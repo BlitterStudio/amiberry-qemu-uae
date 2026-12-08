@@ -1,0 +1,424 @@
+From 890464710af06aeb6b220ee20361cb50bc714e57 Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Mon, 30 Nov 2026 13:35:18 +0100
+Subject: [PATCH 22/33] ppc, tcg: sleep in the guest's idle loop; per-site
+ caches for indirect jumps
+
+Idle: a branch to itself ("b .", the AmigaOS 4 kernel's idle loop) with
+external interrupts enabled can only be left by an interrupt, so the CPU
+halts until one is pending (helper_idle_branch) instead of spinning on the
+host. Over 20 idle seconds QEMU used 21.5 s of CPU before, 1.5 s now; the
+guest runs the same. QEMU_PPC_IDLE=0 turns it off.
+
+Indirect jumps: blr/bctr and their conditional forms remember their last
+target (exec/tb-site.h). The generated code compares the new target with
+it and jumps straight into the remembered block when the block is still
+valid (no CF_INVALID) and the TLB class generation of its page is
+unchanged; otherwise helper_lookup_tb_site looks it up as lookup_tb_ptr
+does and refills the slot. A full jump cache flush now also steps every
+class generation, and tb_flush frees all slots. AmigaOS 4 calls every
+library function through an interface table: List makes about 12 million
+such lookups a second. QEMU_PPC_TB_SITES=0 turns it off.
+
+Alternating A/B runs in one build (sites off/on, quiet host): List SYS: ALL
+2.89-3.16 s -> 2.48-2.55 s, LhA add 5.15-5.62 -> 4.86-4.98 s, Copy
+0.62-0.74 -> 0.51-0.62 s; QEMU's CPU time falls alike.
+
+Checked: the full program round from the host file system (all CRCs),
+stock QEMU on the same image, fmtcheck DOS\7 both ways with Format,
+nametest equal to FFS, the profile workloads.
+
+(cherry picked from commit 70b38b3740c63da203da1c95fe2146f91401500b)
+---
+ accel/tcg/cpu-exec.c         | 68 ++++++++++++++++++++++++++++++++++++
+ accel/tcg/tb-maint.c         |  2 ++
+ accel/tcg/tcg-runtime.h      |  1 +
+ accel/tcg/translate-all.c    |  5 +++
+ include/exec/tb-site.h       | 33 +++++++++++++++++
+ include/tcg/tcg-op-common.h  |  2 ++
+ target/ppc/helper.h          |  1 +
+ target/ppc/tcg-excp_helper.c | 18 ++++++++++
+ target/ppc/translate.c       | 56 ++++++++++++++++++++++++++++-
+ tcg/tcg-op.c                 | 41 ++++++++++++++++++++++
+ 10 files changed, 226 insertions(+), 1 deletion(-)
+ create mode 100644 include/exec/tb-site.h
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 9099b5ccf2..8909367794 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -42,6 +42,7 @@
+ #include "exec/helper-proto-common.h"
+ #include "tcg-accel-ops.h"
+ #include "tb-jmp-cache.h"
++#include "exec/tb-site.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
+ #include "tb-internal.h"
+@@ -421,6 +422,73 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     return tb->tc.ptr;
+ }
+ 
++/* ---- Per-site caches for indirect jumps (exec/tb-site.h) ---- */
++
++#define TB_SITES_MAX (1 << 18)
++
++static TBSite *tb_sites;
++static size_t tb_sites_used;
++static int tb_sites_on = -1;
++
++TBSite *tb_site_new(void)
++{
++    if (tb_sites_on < 0) {
++        const char *e = getenv("QEMU_PPC_TB_SITES");
++        tb_sites_on = !(e && *e == '0');
++    }
++    if (!tb_sites_on) {
++        return NULL;
++    }
++    if (!tb_sites) {
++        tb_sites = g_new0(TBSite, TB_SITES_MAX);
++    }
++    if (tb_sites_used == TB_SITES_MAX) {
++        return NULL;
++    }
++    return &tb_sites[tb_sites_used++];
++}
++
++void tb_site_reset(void)
++{
++    if (tb_sites) {
++        memset(tb_sites, 0, tb_sites_used * sizeof(TBSite));
++    }
++    tb_sites_used = 0;
++}
++
++/* as lookup_tb_ptr, filling the site with what it finds */
++const void *HELPER(lookup_tb_site)(CPUArchState *env, void *ptr)
++{
++    CPUState *cpu = env_cpu(env);
++    TBSite *site = ptr;
++    TranslationBlock *tb;
++
++    cpu->neg.can_do_io = true;
++
++    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
++    s.cflags = curr_cflags(cpu);
++
++    if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
++        cpu_loop_exit(cpu);
++    }
++
++    tb = tb_lookup(cpu, s);
++    if (tb == NULL) {
++        return tcg_code_gen_epilogue;
++    }
++    if (!(tb_cflags(tb) & (CF_INVALID | CF_PCREL))) {
++        CPUJumpCache *jc = cpu->tb_jmp_cache;
++        site->pc = s.pc;
++        site->tb = tb;
++        site->genp = &jc->class_gen[(s.pc >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1)];
++        site->gen = *site->genp;
++    }
++    if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        log_cpu_exec(s.pc, cpu, tb);
++    }
++    return tb->tc.ptr;
++}
++
+ /* Return the current PC from CPU, which may be cached in TB. */
+ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
+ {
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 4313864d2c..fa95c500bb 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -29,6 +29,7 @@
+ #include "accel/tcg/cpu-loop.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "tb-internal.h"
++#include "exec/tb-site.h"
+ #include "system/tcg.h"
+ #include "tcg/tcg.h"
+ #include "tb-hash.h"
+@@ -784,6 +785,7 @@ void tb_flush__exclusive_or_serial(void)
+ 
+     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+     tb_remove_all();
++    tb_site_reset();
+ 
+     tcg_region_reset_all();
+     /* XXX: flush processor icache at this point if cache flush is expensive */
+diff --git a/accel/tcg/tcg-runtime.h b/accel/tcg/tcg-runtime.h
+index 0b832176b3..0785fe9874 100644
+--- a/accel/tcg/tcg-runtime.h
++++ b/accel/tcg/tcg-runtime.h
+@@ -21,6 +21,7 @@ DEF_HELPER_FLAGS_1(ctpop_i32, TCG_CALL_NO_RWG_SE, i32, i32)
+ DEF_HELPER_FLAGS_1(ctpop_i64, TCG_CALL_NO_RWG_SE, i64, i64)
+ 
+ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++DEF_HELPER_FLAGS_2(lookup_tb_site, TCG_CALL_NO_WG_SE, cptr, env, ptr)
+ 
+ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
+ 
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index ea8257935e..0528bf3559 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -634,4 +634,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
++    /* Indirect jump sites (exec/tb-site.h) hold blocks by class
++       generation: a full flush makes them all stale too */
++    for (int i = 0; i < TB_JMP_CLASSES; i++) {
++        jc->class_gen[i]++;
++    }
+ }
+diff --git a/include/exec/tb-site.h b/include/exec/tb-site.h
+new file mode 100644
+index 0000000000..1db97c944d
+--- /dev/null
++++ b/include/exec/tb-site.h
+@@ -0,0 +1,33 @@
++/*
++ * Per-site caches for indirect jumps (see accel/tcg/cpu-exec.c).
++ *
++ * Copyright (c) 2026 Celeritas contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef EXEC_TB_SITE_H
++#define EXEC_TB_SITE_H
++
++#include "exec/translation-block.h"
++
++/*
++ * An indirect jump in translated code remembers where it went last: the
++ * guest address, its translation block and the generation of the TLB class
++ * of that address's page (valid while unchanged). Generated code checks
++ * pc, the block's CF_INVALID and the generation and jumps straight to the
++ * block; anything else goes through helper_lookup_tb_site(), which looks
++ * the block up as lookup_tb_ptr does and refills the slot.
++ */
++typedef struct TBSite {
++    uint64_t pc;
++    TranslationBlock *tb;
++    uint32_t *genp;
++    uint32_t gen;
++} TBSite;
++
++/* a new slot (zeroed), or NULL when none is left until the next tb_flush;
++   NULL also when sites are turned off (QEMU_PPC_TB_SITES=0) */
++TBSite *tb_site_new(void);
++/* all slots free again (tb_flush) */
++void tb_site_reset(void);
++
++#endif
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index c7d1529c4f..2a39dbb6ab 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -84,6 +84,8 @@ void tcg_gen_goto_tb(unsigned idx);
+  * this op is equivalent to calling tcg_gen_exit_tb() with 0 as the argument.
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
++/* With a site cache (exec/tb-site.h); pc: the target address */
++void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc);
+ 
+ void tcg_gen_plugin_cb(unsigned from);
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 05b805bf06..69f6ca9bec 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -17,6 +17,7 @@ DEF_HELPER_1(rfci, void, env)
+ DEF_HELPER_1(rfdi, void, env)
+ DEF_HELPER_1(rfmci, void, env)
+ DEF_HELPER_2(sc_fast, void, env, i32)
++DEF_HELPER_1(idle_branch, void, env)
+ #if defined(TARGET_PPC64)
+ DEF_HELPER_2(scv, noreturn, env, i32)
+ DEF_HELPER_2(pminsn, void, env, i32)
+diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
+index 8914a8344b..9ab3f4bb5c 100644
+--- a/target/ppc/tcg-excp_helper.c
++++ b/target/ppc/tcg-excp_helper.c
+@@ -510,6 +510,24 @@ void helper_sc_fast(CPUPPCState *env, uint32_t lev)
+     ppc_cpu_do_interrupt(cs);
+ }
+ 
++/*
++ * "b ." with external interrupts enabled: nothing but an interrupt can end
++ * it, so the CPU halts until one is pending (ppc_cpu_has_work); env->nip
++ * is the branch, which runs again when the CPU wakes and the interrupt is
++ * taken first. With interrupts disabled it really is an endless loop and
++ * spins as before.
++ */
++void helper_idle_branch(CPUPPCState *env)
++{
++    CPUState *cs = env_cpu(env);
++
++    if ((env->msr >> MSR_EE) & 1 && !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
++        cs->halted = 1;
++        cs->exception_index = EXCP_HLT;
++        cpu_loop_exit(cs);
++    }
++}
++
+ static void do_rfi(CPUPPCState *env, target_ulong nip, target_ulong msr)
+ {
+     /* MSR:POW cannot be set by any form of rfi */
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index be51a66f9c..c19a3ac7b9 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -31,6 +31,7 @@
+ 
+ #include "exec/translator.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-site.h"
+ #include "exec/log.h"
+ #include "qemu/atomic128.h"
+ #include "spr_common.h"
+@@ -3669,6 +3670,33 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
+     }
+ }
+ 
++/*
++ * An indirect jump (blr, bctr and their conditional forms) that
++ * remembers its last target (exec/tb-site.h): when the new target is the
++ * same address, its block is still valid and its page's TLB class has not
++ * been flushed since, the jump goes straight into that block; otherwise
++ * helper_lookup_tb_site looks it up and remembers it. AmigaOS 4 calls
++ * every library function through an interface table, millions of indirect
++ * jumps a second. The block's flags need no check: within a block they
++ * are the block's own (anything that changes them ends it).
++ */
++static void gen_lookup_site_and_goto_ptr(DisasContext *ctx)
++{
++    TBSite *site = NULL;
++
++    if (!ctx->singlestep_flags && !(ctx->base.tb->flags & CF_NO_GOTO_PTR) &&
++        !(tb_cflags(ctx->base.tb) & (CF_USE_ICOUNT | CF_PCREL))) {
++        site = tb_site_new();
++    }
++    if (!site) {
++        gen_lookup_and_goto_ptr(ctx);
++        return;
++    }
++    TCGv_i64 pc = tcg_temp_new_i64();
++    tcg_gen_extu_tl_i64(pc, cpu_nip);
++    tcg_gen_lookup_site_and_goto_ptr(site, pc);
++}
++
+ /***                                Branch                                 ***/
+ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
+                         target_ulong dest)
+@@ -3696,6 +3724,25 @@ static inline void gen_setlr(DisasContext *ctx, target_ulong nip)
+ }
+ 
+ /* b ba bl bla */
++#if !defined(CONFIG_USER_ONLY)
++/*
++ * A branch to itself (the AmigaOS 4 kernel's idle loop is
++ * "b .") can only be left by an interrupt, so the CPU may sleep until one
++ * is pending instead of spinning on the host (helper_idle_branch). Not
++ * under icount/replay or single-stepping. QEMU_PPC_IDLE=0 turns it off.
++ */
++static bool idle_branch_ok(DisasContext *ctx)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_PPC_IDLE");
++        on = !(e && *e == '0');
++    }
++    return on && !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) && !ctx->singlestep_flags;
++}
++#endif
++
+ static void gen_b(DisasContext *ctx)
+ {
+     target_ulong li, target;
+@@ -3714,6 +3761,13 @@ static void gen_b(DisasContext *ctx)
+     } else {
+         gen_update_branch_history(ctx, ctx->cia, NULL, BHRB_TYPE_OTHER);
+     }
++#if !defined(CONFIG_USER_ONLY)
++    if (target == ctx->cia && !LK(ctx->opcode) && idle_branch_ok(ctx)) {
++        /* "b ." waits for an interrupt: the CPU sleeps until one comes */
++        gen_update_nip(ctx, ctx->cia);
++        gen_helper_idle_branch(tcg_env);
++    }
++#endif
+     gen_goto_tb(ctx, 0, target);
+     ctx->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -3832,7 +3886,7 @@ static void gen_bcond(DisasContext *ctx, int type)
+         } else {
+             tcg_gen_andi_tl(cpu_nip, target, ~3);
+         }
+-        gen_lookup_and_goto_ptr(ctx);
++        gen_lookup_site_and_goto_ptr(ctx);
+     }
+     if ((bo & 0x14) != 0x14) {
+         /* fallthrough case */
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 4d15d1abbd..950ddc9b3c 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -27,6 +27,7 @@
+ #include "tcg/tcg-temp-internal.h"
+ #include "tcg/tcg-op-common.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-site.h"
+ #include "exec/plugin-gen.h"
+ #include "tcg-internal.h"
+ #include "tcg-has.h"
+@@ -2625,6 +2626,46 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++/*
++ * As tcg_gen_lookup_and_goto_ptr, for an indirect jump with a
++ * site cache (exec/tb-site.h): pc is the target address, as the CPU state
++ * will have it. A hit (same pc, block still valid, its page's TLB class
++ * generation unchanged) jumps straight into the block.
++ */
++void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
++{
++    if (tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR) {
++        tcg_gen_exit_tb(NULL, 0);
++        return;
++    }
++    plugin_gen_disable_mem_helpers();
++
++    TCGv_ptr sp = tcg_constant_ptr(site);
++    TCGLabel *miss = gen_new_label();
++    TCGv_i64 have = tcg_temp_new_i64();
++    TCGv_ptr tbp = tcg_temp_new_ptr();
++    TCGv_ptr gp = tcg_temp_new_ptr();
++    TCGv_i32 a = tcg_temp_new_i32();
++    TCGv_i32 b = tcg_temp_new_i32();
++    TCGv_ptr code = tcg_temp_new_ptr();
++
++    tcg_gen_ld_i64(have, sp, offsetof(TBSite, pc));
++    tcg_gen_brcond_i64(TCG_COND_NE, have, pc, miss);
++    tcg_gen_ld_ptr(tbp, sp, offsetof(TBSite, tb));
++    tcg_gen_ld_i32(a, tbp, offsetof(TranslationBlock, cflags));
++    tcg_gen_andi_i32(a, a, CF_INVALID);
++    tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
++    tcg_gen_ld_ptr(gp, sp, offsetof(TBSite, genp));
++    tcg_gen_ld_i32(a, gp, 0);
++    tcg_gen_ld_i32(b, sp, offsetof(TBSite, gen));
++    tcg_gen_brcond_i32(TCG_COND_NE, a, b, miss);
++    tcg_gen_ld_ptr(code, tbp, offsetof(TranslationBlock, tc.ptr));
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(code));
++    gen_set_label(miss);
++    gen_helper_lookup_tb_site(code, tcg_env, sp);
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(code));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;

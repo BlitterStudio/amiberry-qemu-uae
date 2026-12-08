@@ -1,0 +1,71 @@
+From 4feb70608f16caac0ea457113a64f7ea68caa78f Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:54:54 +0100
+Subject: [PATCH 25/33] ppc: direct branches to another page use a jump site
+ cache
+
+In system mode a direct branch to another page (a call to a library
+function, a block running on into the next page) cannot be chained, so
+every such branch looked its target up (helper_lookup_tb_ptr, ~12% of
+icon loading). Its target is constant, so the indirect jumps' site cache
+(exec/tb-site.h: pc, block validity, TLB class generation checked in
+generated code) fits it exactly. QEMU_PPC_TB_SITES_DIRECT=0 turns it
+off.
+
+Two boots each, off -> on: icons 2.0 -> 1.85 ms, FGetC/FPutC 275/283 ->
+245/258 ns, Disable+Enable 1.1 -> 1.6 M/s, Text 13.5k -> 16.3k/s, TLS
+records 449 -> 523 MB/s, cleared allocations +13%, network +6%, 2D
++2-4%, plain CPU work unchanged; HTTPS 0.58 -> 0.55 s. Vividus rig ALL
+PASSED, full program suite (network handlers, CRCs) passed.
+
+Also tried: a return-address stack for blr (calls push the site of
+their return target): slower (icons 1.75 -> 1.87 ms, Forbid/Permit -15%)
+because returns' own sites already hit in loops; dropped.
+
+(cherry picked from commit 7bf4d91db78fa6fc4fd84b279be4c8707c139667)
+---
+ target/ppc/translate.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 69ffc437e5..50148e09fd 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3697,6 +3697,24 @@ static void gen_lookup_site_and_goto_ptr(DisasContext *ctx)
+     tcg_gen_lookup_site_and_goto_ptr(site, pc);
+ }
+ 
++/*
++ * A direct branch to another page (a call to a library function,
++ * a block running on into the next page) cannot be chained in system mode,
++ * so it looked its target up every time. Its target never changes, so the
++ * indirect jumps' cache (above) fits it exactly: one site per branch.
++ * QEMU_PPC_TB_SITES_DIRECT=0 turns it off.
++ */
++static bool direct_sites_ok(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_PPC_TB_SITES_DIRECT");
++        on = !(e && *e == '0');
++    }
++    return on;
++}
++
+ /***                                Branch                                 ***/
+ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
+                         target_ulong dest)
+@@ -3711,7 +3729,11 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
+         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
+     } else {
+         tcg_gen_movi_tl(cpu_nip, dest & ~3);
+-        gen_lookup_and_goto_ptr(ctx);
++        if (direct_sites_ok()) {
++            gen_lookup_site_and_goto_ptr(ctx);
++        } else {
++            gen_lookup_and_goto_ptr(ctx);
++        }
+     }
+ }
+ 

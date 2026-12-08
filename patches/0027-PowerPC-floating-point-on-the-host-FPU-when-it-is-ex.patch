@@ -1,0 +1,993 @@
+From ab5194caae7163970c89b8c70217f38f7a68634b Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:59:34 +0100
+Subject: [PATCH 27/33] PowerPC floating point on the host FPU when it is exact
+
+Standard QEMU translates an FP arithmetic instruction into four helper
+calls (reset the softfloat flags, the softfloat operation, FPRF, the FPSCR
+status update). Upstream's hardfloat path in softfloat never applies to
+PowerPC: it needs the inexact flag already set, and PowerPC clears the
+flags before every instruction because FPSCR[FI] reports this
+instruction's inexactness. MP3 decoding spent 78% of the vCPU thread in
+softfloat.
+
+Now fadd, fsub, fmul, fdiv, fmadd, fmsub, fnmadd, fnmsub (each also the
+single-precision form), frsp, fctiw, fctiwz and fcmpu are one helper each
+(helper_HF_*, target/ppc/fpu_hardfloat.c.inc). It uses the host FPU when
+the result is exactly softfloat's and otherwise runs the unchanged
+softfloat sequence:
+- no FP exception enabled, round to nearest, no program exception
+  pending;
+- operands zero or normal with exponents within +-480 (frsp, fctiw*,
+  fcmpu: their own limits); NaNs, infinities, denormals go to softfloat;
+- results zero (exactly) or normal outside the smallest binade, finite;
+  single-precision results within 2^-125..2^127.
+Inexact is found exactly with error-free transformations (TwoSum, the
+product error fma(a,b,-p), the division remainder fma(-q,b,a), and for
+the fused multiply-add r - (a*b + c) as two exact pairs); reading the
+host's sticky flags would cost more than the operation. Single precision
+rounds to double first; that double rounding can only be wrong from a
+double exactly halfway between two singles after an inexact first
+rounding, which falls back. FPSCR gets FPRF, FI, XX, FX as the softfloat
+sequence sets them; FR is left alone as there.
+
+QEMU_PPC_HARDFLOAT=0 translates as standard QEMU; =check runs both
+paths, aborts with the operands on a difference and prints at exit how
+many operations took the fast path. x86 hosts need FMA (otherwise off);
+hosts other than x86 and AArch64 keep it off.
+
+A host-side test, hftest (not part of this tree), links the build's fpu_helper and softfloat
+objects and compares every helper_HF_* with standard QEMU's helper
+sequence (target FPR, FPSCR, softfloat status, CR, pending exception) on
+random and edge-case operands and FPSCR states: 1000 million cases
+(558 million on the fast path), no differences. It catches deliberately
+broken variants (no halfway check, partial fma error, FX missing, wider
+ranges). Guest check: MP3 decoding, an Odyssey page load and boot ran
+980 million FP instructions in check mode with no differences; over
+99.9% took the fast path.
+
+(cherry picked from commit 258093bd4b06677ca9848fe82e46e008085cd4c9)
+---
+ target/ppc/fpu_hardfloat.c.inc     | 551 +++++++++++++++++++++++++++++
+ target/ppc/fpu_helper.c            |  32 +-
+ target/ppc/helper.h                |  21 ++
+ target/ppc/internal.h              |   5 +
+ target/ppc/translate/fp-impl.c.inc | 152 +++++---
+ 5 files changed, 708 insertions(+), 53 deletions(-)
+ create mode 100644 target/ppc/fpu_hardfloat.c.inc
+
+diff --git a/target/ppc/fpu_hardfloat.c.inc b/target/ppc/fpu_hardfloat.c.inc
+new file mode 100644
+index 0000000000..46abd61c70
+--- /dev/null
++++ b/target/ppc/fpu_hardfloat.c.inc
+@@ -0,0 +1,551 @@
++/*
++ * PowerPC floating point on the host FPU ("hardfloat").
++ *
++ * Standard QEMU translates an FP arithmetic instruction into four helper
++ * calls (reset the softfloat flags, the operation, FPRF, the FPSCR status
++ * update) and every operation runs in softfloat. Upstream's own hardfloat
++ * path (fpu/softfloat.c, can_use_fpu) never applies to PowerPC: it needs the
++ * inexact flag already set, and PowerPC clears the flags before every
++ * instruction because FPSCR[FI] must say whether this instruction was
++ * inexact.
++ *
++ * Here each common instruction is one helper (helper_HF_*). It runs the
++ * operation on the host FPU when that gives exactly the softfloat result,
++ * and otherwise the unchanged softfloat sequence. The fast path is taken
++ * only when
++ *  - no FP exception is enabled in FPSCR (VE OE UE ZE XE), the rounding
++ *    mode is round-to-nearest and no program exception is pending;
++ *  - every input is zero or normal with an exponent in [-480, 480]
++ *    (fctiw, fctiwz, frsp, fcmpu have their own, wider limits); denormals,
++ *    infinities, NaNs and huge or tiny values go to softfloat;
++ *  - the result is zero (exactly) or normal and not near the denormal
++ *    range (no underflow before rounding) and not infinite;
++ *  - for division the divisor is not zero.
++ * Inexact is found exactly with error-free transformations: the rounding
++ * error of a sum (TwoSum), of a product (fma(a, b, -p)), the remainder of a
++ * division (fma(-q, b, a)) and of a fused multiply-add (Boldo-Muller style:
++ * r - (a*b + c) as two exact pairs). The input limits make these
++ * transformations exact (no overflow, the error terms are representable).
++ * Reading the host's sticky flags instead costs more than the operation.
++ * Single-precision results are first rounded to double: that double
++ * rounding is wrong only when the double lies exactly halfway between two
++ * singles after an inexact first rounding, which falls back.
++ *
++ * FPSCR is updated as the softfloat sequence does: FPRF from the result
++ * (not for fctiw/fctiwz, FPCC for fcmpu), FI = inexact, XX and FX set when
++ * inexact, FR left alone; the softfloat flags hold inexact or nothing.
++ *
++ * QEMU_PPC_HARDFLOAT=0 translates the instructions as standard QEMU does;
++ * QEMU_PPC_HARDFLOAT=check runs both paths and aborts on any difference
++ * (and prints at exit how often the fast path was taken).
++ * hftest.c (not in this tree) compares both paths on many millions of
++ * operands.
++ */
++
++#include <math.h>
++
++#if defined(__x86_64__) || defined(__i386__)
++#define HF_TARGET __attribute__((target("fma")))
++#define HF_OPAQUE(v) __asm__("" : "+x"(v))
++#elif defined(__aarch64__)
++#define HF_TARGET
++#define HF_OPAQUE(v) __asm__("" : "+w"(v))
++#else
++#define HF_TARGET
++#define HF_OPAQUE(v) do { volatile double hf_v_ = (v); (v) = hf_v_; } while (0)
++#endif
++
++int ppc_hf_mode = -1; /* 0 off, 1 on, 2 check */
++
++enum {
++    HF_FADD, HF_FADDS, HF_FSUB, HF_FSUBS, HF_FMUL, HF_FMULS, HF_FDIV,
++    HF_FDIVS, HF_FMADD, HF_FMADDS, HF_FMSUB, HF_FMSUBS, HF_FNMADD,
++    HF_FNMADDS, HF_FNMSUB, HF_FNMSUBS, HF_FRSP, HF_FCTIW, HF_FCTIWZ,
++    HF_FCMPU, HF_OP_COUNT
++};
++
++/* check mode: operations done on the fast path and in softfloat */
++uint64_t ppc_hf_stat_fast[HF_OP_COUNT];
++uint64_t ppc_hf_stat_slow[HF_OP_COUNT];
++#define hf_stat_fast ppc_hf_stat_fast
++#define hf_stat_slow ppc_hf_stat_slow
++static const char *const hf_op_names[HF_OP_COUNT] = {
++    "fadd", "fadds", "fsub", "fsubs", "fmul", "fmuls", "fdiv", "fdivs",
++    "fmadd", "fmadds", "fmsub", "fmsubs", "fnmadd", "fnmadds", "fnmsub",
++    "fnmsubs", "frsp", "fctiw", "fctiwz", "fcmpu",
++};
++
++static void hf_print_stats(void)
++{
++    int i;
++
++    fprintf(stderr, "hardfloat check: no differences\n");
++    for (i = 0; i < HF_OP_COUNT; i++) {
++        uint64_t n = hf_stat_fast[i] + hf_stat_slow[i];
++        if (n) {
++            fprintf(stderr, "  %-8s %12" PRIu64 " ops, %6.2f%% fast\n",
++                    hf_op_names[i], n, 100.0 * hf_stat_fast[i] / n);
++        }
++    }
++}
++
++int ppc_hardfloat_mode(void)
++{
++    if (ppc_hf_mode < 0) {
++        const char *e = getenv("QEMU_PPC_HARDFLOAT");
++        int m = 1;
++
++        if (e && *e == '0') {
++            m = 0;
++        } else if (e && !strcmp(e, "check")) {
++            m = 2;
++        }
++#if defined(__x86_64__) || defined(__i386__)
++        /* fma() must be the instruction, not a software fallback */
++        if (!__builtin_cpu_supports("fma")) {
++            m = 0;
++        }
++#elif !defined(__aarch64__)
++        m = 0;
++#endif
++        if (m == 2) {
++            atexit(hf_print_stats);
++        }
++        ppc_hf_mode = m;
++    }
++    return ppc_hf_mode;
++}
++
++static inline double hf_d(uint64_t x)
++{
++    double d;
++    memcpy(&d, &x, 8);
++    return d;
++}
++
++static inline uint64_t hf_u(double d)
++{
++    uint64_t x;
++    memcpy(&x, &d, 8);
++    return x;
++}
++
++/* zero, or normal with an unbiased exponent in [-480, 480] */
++static inline bool hf_band(uint64_t x)
++{
++    uint64_t e = (x >> 52) & 0x7ff;
++    return e - (1023 - 480) <= 960 || !(x << 1);
++}
++
++static inline bool hf_env_ok(CPUPPCState *env)
++{
++    return !(env->fpscr & (FP_ENABLES | FP_RN)) &&
++           env->fp_status.float_rounding_mode == float_round_nearest_even &&
++           !env->fp_status.flush_to_zero &&
++           !env->fp_status.flush_inputs_to_zero &&
++           env_cpu(env)->exception_index != POWERPC_EXCP_PROGRAM;
++}
++
++static inline void hf_two_sum(double a, double b, double *s, double *e)
++{
++    double x = a + b;
++    double bb = x - a;
++    *e = (a - (x - bb)) + (b - bb);
++    *s = x;
++}
++
++/* double result r of inexactness ix: true if it is the softfloat result */
++static inline bool hf_fin64(double r, bool ix)
++{
++    uint64_t u = hf_u(r);
++    uint64_t e = (u >> 52) & 0x7ff;
++
++    if (e == 0) {
++        /* zero only when exact; denormals to softfloat */
++        return !(u << 1) && !ix;
++    }
++    /* smallest binade (tininess before rounding) and Inf/NaN */
++    return e != 1 && e != 0x7ff;
++}
++
++/*
++ * Round the double r (inexact: *ix) to single precision as softfloat's
++ * float64r32 does; false when that cannot be done exactly here.
++ */
++static inline bool hf_fin32(double r, bool *ix, uint64_t *res)
++{
++    uint64_t u = hf_u(r);
++    uint64_t e = (u >> 52) & 0x7ff;
++    double d;
++
++    if (!(u << 1)) {
++        *res = u;
++        return !*ix;
++    }
++    /* 2^-125 <= |r| < 2^127: no tininess, no overflow as a single */
++    if (e - (1023 - 125) > 251) {
++        return false;
++    }
++    /* double rounding can be wrong only from a halfway double */
++    if (*ix && (u & 0x1fffffff) == 0x10000000) {
++        return false;
++    }
++    d = (float)r;
++    *ix = *ix || d != r;
++    *res = hf_u(d);
++    return true;
++}
++
++HF_TARGET static inline bool hf_add(uint64_t a, uint64_t b, bool single,
++                                    uint64_t *res, bool *ix)
++{
++    double x, y, r, e;
++
++    if (!hf_band(a) || !hf_band(b)) {
++        return false;
++    }
++    x = hf_d(a);
++    y = hf_d(b);
++    hf_two_sum(x, y, &r, &e);
++    *ix = e != 0;
++    if (single) {
++        return hf_fin32(r, ix, res);
++    }
++    *res = hf_u(r);
++    return hf_fin64(r, *ix);
++}
++
++HF_TARGET static inline bool hf_mul(uint64_t a, uint64_t b, bool single,
++                                    uint64_t *res, bool *ix)
++{
++    double x, y, r;
++
++    if (!hf_band(a) || !hf_band(b)) {
++        return false;
++    }
++    x = hf_d(a);
++    y = hf_d(b);
++    r = x * y;
++    HF_OPAQUE(r);
++    *ix = __builtin_fma(x, y, -r) != 0;
++    if (single) {
++        return hf_fin32(r, ix, res);
++    }
++    *res = hf_u(r);
++    return hf_fin64(r, *ix);
++}
++
++HF_TARGET static inline bool hf_div(uint64_t a, uint64_t b, bool single,
++                                    uint64_t *res, bool *ix)
++{
++    double x, y, q;
++
++    if (!hf_band(a) || !hf_band(b) || !(b << 1)) {
++        return false;
++    }
++    x = hf_d(a);
++    y = hf_d(b);
++    q = x / y;
++    HF_OPAQUE(q);
++    *ix = __builtin_fma(-q, y, x) != 0;
++    if (single) {
++        return hf_fin32(q, ix, res);
++    }
++    *res = hf_u(q);
++    return hf_fin64(q, *ix);
++}
++
++/* a * b + c (c already negated for fmsub), result negated for fnm* */
++HF_TARGET static inline bool hf_madd(uint64_t a, uint64_t b, uint64_t c,
++                                     bool negr, bool single,
++                                     uint64_t *res, bool *ix)
++{
++    double x, y, z, r, ph, pl, s, se, d, de, q, qe;
++
++    if (!hf_band(a) || !hf_band(b) || !hf_band(c)) {
++        return false;
++    }
++    x = hf_d(a);
++    y = hf_d(b);
++    z = hf_d(c);
++    r = __builtin_fma(x, y, z);
++    /* exact: x*y = ph + pl, ph + z = s + se, r - s = d + de, se + pl = q + qe */
++    ph = x * y;
++    HF_OPAQUE(ph);
++    pl = __builtin_fma(x, y, -ph);
++    hf_two_sum(ph, z, &s, &se);
++    hf_two_sum(r, -s, &d, &de);
++    hf_two_sum(se, pl, &q, &qe);
++    /* r == x*y + z  <=>  r - s == se + pl; both pairs are (RN(v), v - RN(v)) */
++    *ix = !(d == q && de == qe);
++    if (negr) {
++        r = -r;
++    }
++    if (single) {
++        return hf_fin32(r, ix, res);
++    }
++    *res = hf_u(r);
++    return hf_fin64(r, *ix);
++}
++
++static inline uint64_t hf_fprf(uint64_t res)
++{
++    bool neg = res >> 63;
++
++    if (!(res << 1)) {
++        return (uint64_t)(neg ? 0x12 : 0x02) << FPSCR_FPRF;
++    }
++    return (uint64_t)(neg ? 0x08 : 0x04) << FPSCR_FPRF;
++}
++
++/* FPSCR and softfloat flags after a fast operation */
++static inline uint64_t hf_fpscr(uint64_t fpscr, uint64_t res, bool ix,
++                                bool fprf)
++{
++    if (fprf) {
++        fpscr = (fpscr & ~FP_FPRF) | hf_fprf(res);
++    }
++    fpscr &= ~FP_FI;
++    if (ix) {
++        fpscr |= FP_XX | FP_FX | FP_FI;
++    }
++    return fpscr;
++}
++
++static void hf_mismatch(CPUPPCState *env, int op, const uint64_t *in, int n,
++                        uint64_t fres, uint64_t ffpscr, int fflags,
++                        uint64_t sres, uint64_t sfpscr, int sflags)
++{
++    int i;
++
++    fprintf(stderr, "hardfloat check: %s differs at %08x\n",
++            hf_op_names[op], (unsigned)env->nip);
++    for (i = 0; i < n; i++) {
++        fprintf(stderr, "  in%d %016" PRIx64 "\n", i, in[i]);
++    }
++    fprintf(stderr, "  fast %016" PRIx64 " fpscr %08" PRIx64 " flags %04x\n"
++            "  soft %016" PRIx64 " fpscr %08" PRIx64 " flags %04x\n",
++            fres, ffpscr, fflags, sres, sfpscr, sflags);
++    abort();
++}
++
++/* the softfloat sequence of standard QEMU, for an arithmetic instruction */
++#define HF_SLOW_BODY(expr)                                                 \
++    set_float_exception_flags(0, &env->fp_status);                         \
++    res = (expr);                                                          \
++    *cpu_fpr_ptr(env, frt) = res;                                          \
++    helper_compute_fprf_float64(env, res);                                 \
++    do_float_check_status(env, true, ra)
++
++/*
++ * One helper per instruction. FAST computes (res, ix) and is false when
++ * softfloat must do it; SLOW is the standard softfloat operation.
++ */
++#define HF_ARITH(NAME, OPN, PARAMS, INS, NIN, FAST, SLOW)                  \
++HF_TARGET void helper_HF_##NAME(CPUPPCState *env, PARAMS, uint32_t frt)    \
++{                                                                          \
++    uintptr_t ra = GETPC();                                                \
++    uint64_t res, fres = 0;                                                \
++    bool ix = false, fast = false;                                                 \
++                                                                           \
++    if (hf_env_ok(env) && (FAST)) {                                        \
++        if (likely(ppc_hf_mode == 1)) {                              \
++            *cpu_fpr_ptr(env, frt) = fres;                                 \
++            env->fpscr = hf_fpscr(env->fpscr, fres, ix, true);             \
++            set_float_exception_flags(ix ? float_flag_inexact : 0,         \
++                                      &env->fp_status);                    \
++            return;                                                        \
++        }                                                                  \
++        fast = true;                                                       \
++    }                                                                      \
++    if (unlikely(ppc_hf_mode == 2)) {                                \
++        uint64_t in[3] = INS;                                              \
++        uint64_t ffpscr = hf_fpscr(env->fpscr, fres, ix, true);            \
++        int sflags;                                                        \
++        if (!fast) {                                                       \
++            hf_stat_slow[OPN]++;                                           \
++            HF_SLOW_BODY(SLOW);                                            \
++            return;                                                        \
++        }                                                                  \
++        hf_stat_fast[OPN]++;                                               \
++        HF_SLOW_BODY(SLOW);                                                \
++        sflags = get_float_exception_flags(&env->fp_status);               \
++        if (res != fres || env->fpscr != ffpscr ||                         \
++            sflags != (ix ? float_flag_inexact : 0)) {                     \
++            hf_mismatch(env, OPN, in, NIN, fres, ffpscr,                   \
++                        ix ? float_flag_inexact : 0,                       \
++                        res, env->fpscr, sflags);                          \
++        }                                                                  \
++        return;                                                            \
++    }                                                                      \
++    HF_SLOW_BODY(SLOW);                                                    \
++}
++
++#define HF_P2 uint64_t a, uint64_t b
++#define HF_P3 uint64_t a, uint64_t b, uint64_t c
++#define HF_I2 { a, b, 0 }
++#define HF_I3 { a, b, c }
++#define HF_NEG(x) ((x) ^ (1ull << 63))
++
++HF_ARITH(FADD, HF_FADD, HF_P2, HF_I2, 2,
++         hf_add(a, b, false, &fres, &ix), do_FADD(env, a, b, ra))
++HF_ARITH(FADDS, HF_FADDS, HF_P2, HF_I2, 2,
++         hf_add(a, b, true, &fres, &ix), do_FADDS(env, a, b, ra))
++HF_ARITH(FSUB, HF_FSUB, HF_P2, HF_I2, 2,
++         hf_add(a, HF_NEG(b), false, &fres, &ix), do_FSUB(env, a, b, ra))
++HF_ARITH(FSUBS, HF_FSUBS, HF_P2, HF_I2, 2,
++         hf_add(a, HF_NEG(b), true, &fres, &ix), do_FSUBS(env, a, b, ra))
++HF_ARITH(FMUL, HF_FMUL, HF_P2, HF_I2, 2,
++         hf_mul(a, b, false, &fres, &ix), do_FMUL(env, a, b, ra))
++HF_ARITH(FMULS, HF_FMULS, HF_P2, HF_I2, 2,
++         hf_mul(a, b, true, &fres, &ix), do_FMULS(env, a, b, ra))
++HF_ARITH(FDIV, HF_FDIV, HF_P2, HF_I2, 2,
++         hf_div(a, b, false, &fres, &ix), do_FDIV(env, a, b, ra))
++HF_ARITH(FDIVS, HF_FDIVS, HF_P2, HF_I2, 2,
++         hf_div(a, b, true, &fres, &ix), do_FDIVS(env, a, b, ra))
++
++#define HF_MADD(NAME, OPN, NEGC, NEGR, FLGS)                               \
++HF_ARITH(NAME, OPN, HF_P3, HF_I3, 3,                                       \
++         hf_madd(a, b, NEGC ? HF_NEG(c) : c, NEGR, false, &fres, &ix),     \
++         do_fmadd(env, a, b, c, FLGS, ra))                                 \
++HF_ARITH(NAME##S, OPN##S, HF_P3, HF_I3, 3,                                 \
++         hf_madd(a, b, NEGC ? HF_NEG(c) : c, NEGR, true, &fres, &ix),      \
++         do_fmadds(env, a, b, c, FLGS, ra))
++
++HF_MADD(FMADD, HF_FMADD, 0, 0, MADD_FLGS)
++HF_MADD(FMSUB, HF_FMSUB, 1, 0, MSUB_FLGS)
++HF_MADD(FNMADD, HF_FNMADD, 0, 1, NMADD_FLGS)
++HF_MADD(FNMSUB, HF_FNMSUB, 1, 1, NMSUB_FLGS)
++
++/* frsp: round to single */
++HF_TARGET static inline bool hf_frsp(uint64_t a, uint64_t *res, bool *ix)
++{
++    *ix = false;
++    return hf_fin32(hf_d(a), ix, res);
++}
++
++/* fctiw (round to nearest) and fctiwz (toward zero), |a| < 2^30 / 2^31 */
++HF_TARGET static inline bool hf_fctiw(uint64_t a, bool trunc, uint64_t *res,
++                                      bool *ix)
++{
++    uint64_t e = (a >> 52) & 0x7ff;
++    double x = hf_d(a), y;
++    int32_t t;
++
++    if (!(a << 1)) {
++        *res = 0;
++        *ix = false;
++        return true;
++    }
++    if (e == 0 || e >= 1023 + (trunc ? 31 : 30)) {
++        return false;
++    }
++    if (trunc) {
++        t = (int32_t)x;
++        y = t;
++    } else {
++        /* round to an integer in the current (nearest) mode */
++        const double magic = 6755399441055744.0; /* 1.5 * 2^52 */
++        y = x + magic;
++        HF_OPAQUE(y);
++        y = y - magic;
++        t = (int32_t)y;
++    }
++    *ix = y != x;
++    *res = (uint64_t)(int64_t)t;
++    return true;
++}
++
++#define HF_CONVERT(NAME, OPN, FAST, SLOW, FPRF)                            \
++HF_TARGET void helper_HF_##NAME(CPUPPCState *env, uint64_t a,             \
++                                uint32_t frt)                              \
++{                                                                          \
++    uintptr_t ra = GETPC();                                                \
++    uint64_t res, fres = 0;                                                \
++    bool ix = false, fast = false;                                                 \
++                                                                           \
++    if (hf_env_ok(env) && (FAST)) {                                        \
++        if (likely(ppc_hf_mode == 1)) {                              \
++            *cpu_fpr_ptr(env, frt) = fres;                                 \
++            env->fpscr = hf_fpscr(env->fpscr, fres, ix, FPRF);             \
++            set_float_exception_flags(ix ? float_flag_inexact : 0,         \
++                                      &env->fp_status);                    \
++            return;                                                        \
++        }                                                                  \
++        fast = true;                                                       \
++    }                                                                      \
++    if (fast) {                                                            \
++        hf_stat_fast[OPN]++;                                               \
++    } else if (ppc_hf_mode == 2) {                                   \
++        hf_stat_slow[OPN]++;                                               \
++    }                                                                      \
++    {                                                                      \
++        uint64_t ffpscr = hf_fpscr(env->fpscr, fres, ix, FPRF);            \
++        int sflags;                                                        \
++        set_float_exception_flags(0, &env->fp_status);                     \
++        res = (SLOW);                                                      \
++        *cpu_fpr_ptr(env, frt) = res;                                      \
++        if (FPRF) {                                                        \
++            helper_compute_fprf_float64(env, res);                         \
++        }                                                                  \
++        do_float_check_status(env, true, ra);                              \
++        sflags = get_float_exception_flags(&env->fp_status);               \
++        if (fast && (res != fres || env->fpscr != ffpscr ||                \
++                     sflags != (ix ? float_flag_inexact : 0))) {           \
++            uint64_t in[1] = { a };                                        \
++            hf_mismatch(env, OPN, in, 1, fres, ffpscr,                     \
++                        ix ? float_flag_inexact : 0,                       \
++                        res, env->fpscr, sflags);                          \
++        }                                                                  \
++    }                                                                      \
++}
++
++HF_CONVERT(FRSP, HF_FRSP, hf_frsp(a, &fres, &ix), do_frsp(env, a, ra), true)
++HF_CONVERT(FCTIW, HF_FCTIW, hf_fctiw(a, false, &fres, &ix),
++           do_FCTIW(env, a, ra), false)
++HF_CONVERT(FCTIWZ, HF_FCTIWZ, hf_fctiw(a, true, &fres, &ix),
++           do_FCTIWZ(env, a, ra), false)
++
++/* fcmpu: neither input NaN or denormal */
++static inline bool hf_cmp_ok(uint64_t x)
++{
++    uint64_t e = (x >> 52) & 0x7ff;
++    return e == 0 ? !(x << 1) : e != 0x7ff || !(x << 12);
++}
++
++void helper_HF_FCMPU(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t bf)
++{
++    uintptr_t ra = GETPC();
++    uint64_t ffpscr = 0;
++    uint32_t fcrf = 0;
++    bool fast = false;
++
++    if (hf_env_ok(env) && hf_cmp_ok(a) && hf_cmp_ok(b)) {
++        double x = hf_d(a), y = hf_d(b);
++
++        fcrf = x < y ? 0x08 : x > y ? 0x04 : 0x02;
++        ffpscr = (env->fpscr & ~(FP_FPCC | FP_FI)) |
++                 ((uint64_t)fcrf << FPSCR_FPCC);
++        if (likely(ppc_hf_mode == 1)) {
++            env->fpscr = ffpscr;
++            env->crf[bf] = fcrf;
++            set_float_exception_flags(0, &env->fp_status);
++            return;
++        }
++        fast = true;
++    }
++    if (fast) {
++        hf_stat_fast[HF_FCMPU]++;
++    } else if (ppc_hf_mode == 2) {
++        hf_stat_slow[HF_FCMPU]++;
++    }
++    set_float_exception_flags(0, &env->fp_status);
++    do_fcmpu(env, a, b, bf, ra);
++    do_float_check_status(env, true, ra);
++    if (fast && (env->crf[bf] != fcrf || env->fpscr != ffpscr ||
++                 get_float_exception_flags(&env->fp_status))) {
++        uint64_t in[2] = { a, b };
++        hf_mismatch(env, HF_FCMPU, in, 2, fcrf, ffpscr, 0, env->crf[bf],
++                    env->fpscr, get_float_exception_flags(&env->fp_status));
++    }
++}
+diff --git a/target/ppc/fpu_helper.c b/target/ppc/fpu_helper.c
+index c1bdde9e10..ec792c9ec5 100644
+--- a/target/ppc/fpu_helper.c
++++ b/target/ppc/fpu_helper.c
+@@ -551,15 +551,21 @@ static uint64_t float_invalid_cvt(CPUPPCState *env, int flags,
+     return flags & float_flag_invalid_cvti ? ret : ret_nan;
+ }
+ 
++/* do_<op> takes the return address (also used by hardfloat) */
+ #define FPU_FCTI(op, cvt, nanval)                                      \
+-uint64_t helper_##op(CPUPPCState *env, float64 arg)                    \
++static inline uint64_t do_##op(CPUPPCState *env, float64 arg,          \
++                               uintptr_t ra)                           \
+ {                                                                      \
+     uint64_t ret = float64_to_##cvt(arg, &env->fp_status);             \
+     int flags = get_float_exception_flags(&env->fp_status);            \
+     if (unlikely(flags & float_flag_invalid)) {                        \
+-        ret = float_invalid_cvt(env, flags, ret, nanval, 1, GETPC());  \
++        ret = float_invalid_cvt(env, flags, ret, nanval, 1, ra);       \
+     }                                                                  \
+     return ret;                                                        \
++}                                                                      \
++uint64_t helper_##op(CPUPPCState *env, float64 arg)                    \
++{                                                                      \
++    return do_##op(env, arg, GETPC());                                 \
+ }
+ 
+ FPU_FCTI(FCTIW, int32, 0x80000000U)
+@@ -767,13 +773,17 @@ float64 helper_##name(CPUPPCState *env, float64 arg)                          \
+ }
+ 
+ #define FPU_HELPER(name, op, flags_handler)                                   \
+-float64 helper_##name(CPUPPCState *env, float64 arg1, float64 arg2)           \
++static inline float64 do_##name(CPUPPCState *env, float64 arg1,               \
++                                float64 arg2, uintptr_t ra)                   \
+ {                                                                             \
+     float64 ret = op(arg1, arg2, &env->fp_status);                            \
+     int flags = get_float_exception_flags(&env->fp_status);                   \
+-    uintptr_t ra = GETPC();                                                   \
+     flags_handler(env, flags, ra);                                            \
+     return ret;                                                               \
++}                                                                             \
++float64 helper_##name(CPUPPCState *env, float64 arg1, float64 arg2)           \
++{                                                                             \
++    return do_##name(env, arg1, arg2, GETPC());                               \
+ }
+ 
+ FPU_FRE(FRE, float64_div)
+@@ -871,8 +881,8 @@ uint32_t helper_FTSQRT(uint64_t frb)
+     return 0x8 | (fg_flag ? 4 : 0) | (fe_flag ? 2 : 0);
+ }
+ 
+-void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+-                  uint32_t crfD)
++static inline void do_fcmpu(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
++                            uint32_t crfD, uintptr_t ra)
+ {
+     CPU_DoubleU farg1, farg2;
+     uint32_t ret = 0;
+@@ -898,10 +908,16 @@ void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+                  && (float64_is_signaling_nan(farg1.d, &env->fp_status) ||
+                      float64_is_signaling_nan(farg2.d, &env->fp_status)))) {
+         /* sNaN comparison */
+-        float_invalid_op_vxsnan(env, GETPC());
++        float_invalid_op_vxsnan(env, ra);
+     }
+ }
+ 
++void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
++                  uint32_t crfD)
++{
++    do_fcmpu(env, arg1, arg2, crfD, GETPC());
++}
++
+ void helper_FCMPO(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+                   uint32_t crfD)
+ {
+@@ -3657,3 +3673,5 @@ void helper_XVF64GERNN(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
+     vsxger(env, a, b, at, mask, true, true, true, vsxger_mul64,
+            vsxger_muladd64, vsxger_zero64);
+ }
++
++#include "fpu_hardfloat.c.inc"
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 69f6ca9bec..b15612b47a 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -132,6 +132,27 @@ DEF_HELPER_4(FMADDS, i64, env, i64, i64, i64)
+ DEF_HELPER_4(FMSUBS, i64, env, i64, i64, i64)
+ DEF_HELPER_4(FNMADDS, i64, env, i64, i64, i64)
+ DEF_HELPER_4(FNMSUBS, i64, env, i64, i64, i64)
++/* Whole instructions with the host FPU fast path */
++DEF_HELPER_4(HF_FADD, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FADDS, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FSUB, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FSUBS, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FMUL, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FMULS, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FDIV, void, env, i64, i64, i32)
++DEF_HELPER_4(HF_FDIVS, void, env, i64, i64, i32)
++DEF_HELPER_5(HF_FMADD, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FMADDS, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FMSUB, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FMSUBS, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FNMADD, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FNMADDS, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FNMSUB, void, env, i64, i64, i64, i32)
++DEF_HELPER_5(HF_FNMSUBS, void, env, i64, i64, i64, i32)
++DEF_HELPER_3(HF_FRSP, void, env, i64, i32)
++DEF_HELPER_3(HF_FCTIW, void, env, i64, i32)
++DEF_HELPER_3(HF_FCTIWZ, void, env, i64, i32)
++DEF_HELPER_4(HF_FCMPU, void, env, i64, i64, i32)
+ DEF_HELPER_2(FSQRT, f64, env, f64)
+ DEF_HELPER_2(FSQRTS, f64, env, f64)
+ DEF_HELPER_2(FRE, i64, env, i64)
+diff --git a/target/ppc/internal.h b/target/ppc/internal.h
+index a3bb12afd9..31a293eff7 100644
+--- a/target/ppc/internal.h
++++ b/target/ppc/internal.h
+@@ -331,4 +331,9 @@ static inline int ger_pack_masks(int pmsk, int ymsk, int xmsk)
+ TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs);
+ #endif
+ 
++/* FP on the host FPU (fpu_hardfloat.c.inc): 0 off, 1 on, 2 check */
++int ppc_hardfloat_mode(void);
++extern int ppc_hf_mode;
++extern uint64_t ppc_hf_stat_fast[], ppc_hf_stat_slow[];
++
+ #endif /* PPC_INTERNAL_H */
+diff --git a/target/ppc/translate/fp-impl.c.inc b/target/ppc/translate/fp-impl.c.inc
+index 464fb1d90f..af03618ab7 100644
+--- a/target/ppc/translate/fp-impl.c.inc
++++ b/target/ppc/translate/fp-impl.c.inc
+@@ -29,10 +29,25 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
+ }
+ #endif
+ 
++/*
++ * With QEMU_PPC_HARDFLOAT on, an instruction is one helper that
++ * runs it on the host FPU when that is exact (fpu_hardfloat.c.inc), instead
++ * of reset/operation/FPRF/status helpers. The helper writes the target FPR.
++ */
++typedef void hf_helper3(TCGv_ptr, TCGv_i64, TCGv_i64, TCGv_i64, TCGv_i32);
++typedef void hf_helper2(TCGv_ptr, TCGv_i64, TCGv_i64, TCGv_i32);
++typedef void hf_helper1(TCGv_ptr, TCGv_i64, TCGv_i32);
++
++static inline bool hf_on(void)
++{
++    return ppc_hardfloat_mode() != 0;
++}
++
+ /***                       Floating-Point arithmetic                       ***/
+ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
+                           void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                         TCGv_i64, TCGv_i64))
++                                         TCGv_i64, TCGv_i64),
++                          hf_helper3 *hf)
+ {
+     TCGv_i64 t0, t1, t2, t3;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+@@ -41,6 +56,16 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
+     t3 = tcg_temp_new_i64();
++    if (hf_on()) {
++        get_fpr(t0, a->fra);
++        get_fpr(t1, a->frc);
++        get_fpr(t2, a->frb);
++        hf(tcg_env, t0, t1, t2, tcg_constant_i32(a->frt));
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
+     gen_reset_fpstatus();
+     get_fpr(t0, a->fra);
+     get_fpr(t1, a->frc);
+@@ -56,7 +81,8 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
+ 
+ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
+                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                        TCGv_i64))
++                                        TCGv_i64),
++                         hf_helper2 *hf)
+ {
+     TCGv_i64 t0, t1, t2;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+@@ -64,6 +90,15 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
++    if (hf_on()) {
++        get_fpr(t0, a->fra);
++        get_fpr(t1, a->frb);
++        hf(tcg_env, t0, t1, tcg_constant_i32(a->frt));
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
+     gen_reset_fpstatus();
+     get_fpr(t0, a->fra);
+     get_fpr(t1, a->frb);
+@@ -78,7 +113,8 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
+ 
+ static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
+                          void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
+-                                        TCGv_i64))
++                                        TCGv_i64),
++                         hf_helper2 *hf)
+ {
+     TCGv_i64 t0, t1, t2;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+@@ -86,6 +122,15 @@ static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+     t2 = tcg_temp_new_i64();
++    if (hf_on()) {
++        get_fpr(t0, a->fra);
++        get_fpr(t1, a->frc);
++        hf(tcg_env, t0, t1, tcg_constant_i32(a->frt));
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
+     gen_reset_fpstatus();
+     get_fpr(t0, a->fra);
+     get_fpr(t1, a->frc);
+@@ -100,12 +145,20 @@ static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
+ 
+ static bool do_round_convert(DisasContext *ctx, arg_X_tb_rc *a,
+                              void (*helper)(TCGv_i64, TCGv_env, TCGv_i64),
+-                             bool set_fprf)
++                             bool set_fprf, hf_helper1 *hf)
+ {
+     TCGv_i64 t0, t1;
+     REQUIRE_FPU(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
++    if (hf && hf_on()) {
++        get_fpr(t0, a->rb);
++        hf(tcg_env, t0, tcg_constant_i32(a->rt));
++        if (unlikely(a->rc)) {
++            gen_set_cr1_from_fpscr(ctx);
++        }
++        return true;
++    }
+     gen_reset_fpstatus();
+     get_fpr(t0, a->rb);
+     helper(t1, tcg_env, t0);
+@@ -183,24 +236,24 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
+     return true;
+ }
+ 
+-TRANS(FADD, do_helper_ab, gen_helper_FADD);
+-TRANS(FADDS, do_helper_ab, gen_helper_FADDS);
+-TRANS(FSUB, do_helper_ab, gen_helper_FSUB);
+-TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS);
+-TRANS(FDIV, do_helper_ab, gen_helper_FDIV);
+-TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS);
+-TRANS(FMUL, do_helper_ac, gen_helper_FMUL);
+-TRANS(FMULS, do_helper_ac, gen_helper_FMULS);
+-
+-TRANS(FMADD, do_helper_acb, gen_helper_FMADD);
+-TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS);
+-TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB);
+-TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS);
+-
+-TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD);
+-TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS);
+-TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB);
+-TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS);
++TRANS(FADD, do_helper_ab, gen_helper_FADD, gen_helper_HF_FADD);
++TRANS(FADDS, do_helper_ab, gen_helper_FADDS, gen_helper_HF_FADDS);
++TRANS(FSUB, do_helper_ab, gen_helper_FSUB, gen_helper_HF_FSUB);
++TRANS(FSUBS, do_helper_ab, gen_helper_FSUBS, gen_helper_HF_FSUBS);
++TRANS(FDIV, do_helper_ab, gen_helper_FDIV, gen_helper_HF_FDIV);
++TRANS(FDIVS, do_helper_ab, gen_helper_FDIVS, gen_helper_HF_FDIVS);
++TRANS(FMUL, do_helper_ac, gen_helper_FMUL, gen_helper_HF_FMUL);
++TRANS(FMULS, do_helper_ac, gen_helper_FMULS, gen_helper_HF_FMULS);
++
++TRANS(FMADD, do_helper_acb, gen_helper_FMADD, gen_helper_HF_FMADD);
++TRANS(FMADDS, do_helper_acb, gen_helper_FMADDS, gen_helper_HF_FMADDS);
++TRANS(FMSUB, do_helper_acb, gen_helper_FMSUB, gen_helper_HF_FMSUB);
++TRANS(FMSUBS, do_helper_acb, gen_helper_FMSUBS, gen_helper_HF_FMSUBS);
++
++TRANS(FNMADD, do_helper_acb, gen_helper_FNMADD, gen_helper_HF_FNMADD);
++TRANS(FNMADDS, do_helper_acb, gen_helper_FNMADDS, gen_helper_HF_FNMADDS);
++TRANS(FNMSUB, do_helper_acb, gen_helper_FNMSUB, gen_helper_HF_FNMSUB);
++TRANS(FNMSUBS, do_helper_acb, gen_helper_FNMSUBS, gen_helper_HF_FNMSUBS);
+ 
+ TRANS_FLAGS(FLOAT_EXT, FRE, do_helper_bs, gen_helper_FRE);
+ TRANS_FLAGS(FLOAT_FRES, FRES, do_helper_bs, gen_helper_FRES);
+@@ -211,26 +264,26 @@ TRANS(FSQRT, do_helper_fsqrt, gen_helper_FSQRT);
+ TRANS(FSQRTS, do_helper_fsqrt, gen_helper_FSQRTS);
+ 
+ /***                     Floating-Point round & convert                    ***/
+-TRANS_FLAGS(FLOAT, FRSP, do_round_convert, gen_helper_FRSP, true);
+-TRANS_FLAGS(FLOAT_EXT, FRIN, do_round_convert, gen_helper_FRIN, true);
+-TRANS_FLAGS(FLOAT_EXT, FRIZ, do_round_convert, gen_helper_FRIZ, true);
+-TRANS_FLAGS(FLOAT_EXT, FRIP, do_round_convert, gen_helper_FRIP, true);
+-TRANS_FLAGS(FLOAT_EXT, FRIM, do_round_convert, gen_helper_FRIM, true);
+-
+-TRANS_FLAGS(FLOAT, FCTIW, do_round_convert, gen_helper_FCTIW, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCTIWU, do_round_convert, gen_helper_FCTIWU, false);
+-TRANS_FLAGS(FLOAT, FCTIWZ, do_round_convert, gen_helper_FCTIWZ, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCTIWUZ, do_round_convert, gen_helper_FCTIWUZ, false);
+-
+-TRANS_FLAGS2(FP_CVT_S64, FCTID, do_round_convert, gen_helper_FCTID, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCTIDU, do_round_convert, gen_helper_FCTIDU, false);
+-TRANS_FLAGS2(FP_CVT_S64, FCTIDZ, do_round_convert, gen_helper_FCTIDZ, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCTIDUZ, do_round_convert, gen_helper_FCTIDUZ, false);
+-
+-TRANS_FLAGS2(FP_CVT_S64, FCFID, do_round_convert, gen_helper_FCFID, true);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCFIDS, do_round_convert, gen_helper_FCFIDS, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCFIDU, do_round_convert, gen_helper_FCFIDU, false);
+-TRANS_FLAGS2(FP_CVT_ISA206, FCFIDUS, do_round_convert, gen_helper_FCFIDUS, false);
++TRANS_FLAGS(FLOAT, FRSP, do_round_convert, gen_helper_FRSP, true, gen_helper_HF_FRSP);
++TRANS_FLAGS(FLOAT_EXT, FRIN, do_round_convert, gen_helper_FRIN, true, NULL);
++TRANS_FLAGS(FLOAT_EXT, FRIZ, do_round_convert, gen_helper_FRIZ, true, NULL);
++TRANS_FLAGS(FLOAT_EXT, FRIP, do_round_convert, gen_helper_FRIP, true, NULL);
++TRANS_FLAGS(FLOAT_EXT, FRIM, do_round_convert, gen_helper_FRIM, true, NULL);
++
++TRANS_FLAGS(FLOAT, FCTIW, do_round_convert, gen_helper_FCTIW, false, gen_helper_HF_FCTIW);
++TRANS_FLAGS2(FP_CVT_ISA206, FCTIWU, do_round_convert, gen_helper_FCTIWU, false, NULL);
++TRANS_FLAGS(FLOAT, FCTIWZ, do_round_convert, gen_helper_FCTIWZ, false, gen_helper_HF_FCTIWZ);
++TRANS_FLAGS2(FP_CVT_ISA206, FCTIWUZ, do_round_convert, gen_helper_FCTIWUZ, false, NULL);
++
++TRANS_FLAGS2(FP_CVT_S64, FCTID, do_round_convert, gen_helper_FCTID, false, NULL);
++TRANS_FLAGS2(FP_CVT_ISA206, FCTIDU, do_round_convert, gen_helper_FCTIDU, false, NULL);
++TRANS_FLAGS2(FP_CVT_S64, FCTIDZ, do_round_convert, gen_helper_FCTIDZ, false, NULL);
++TRANS_FLAGS2(FP_CVT_ISA206, FCTIDUZ, do_round_convert, gen_helper_FCTIDUZ, false, NULL);
++
++TRANS_FLAGS2(FP_CVT_S64, FCFID, do_round_convert, gen_helper_FCFID, true, NULL);
++TRANS_FLAGS2(FP_CVT_ISA206, FCFIDS, do_round_convert, gen_helper_FCFIDS, false, NULL);
++TRANS_FLAGS2(FP_CVT_ISA206, FCFIDU, do_round_convert, gen_helper_FCFIDU, false, NULL);
++TRANS_FLAGS2(FP_CVT_ISA206, FCFIDUS, do_round_convert, gen_helper_FCFIDUS, false, NULL);
+ 
+ static bool trans_FTDIV(DisasContext *ctx, arg_X_bf *a)
+ {
+@@ -259,7 +312,8 @@ static bool trans_FTSQRT(DisasContext *ctx, arg_X_bf_b *a)
+ /***                         Floating-Point compare                        ***/
+ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
+                           void (*helper)(TCGv_env, TCGv_i64, TCGv_i64,
+-                                         TCGv_i32))
++                                         TCGv_i32),
++                          hf_helper2 *hf)
+ {
+     TCGv_i32 crf;
+     TCGv_i64 t0, t1;
+@@ -267,8 +321,14 @@ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
+     REQUIRE_FPU(ctx);
+     t0 = tcg_temp_new_i64();
+     t1 = tcg_temp_new_i64();
+-    gen_reset_fpstatus();
+     crf = tcg_constant_i32(a->bf);
++    if (hf && hf_on()) {
++        get_fpr(t0, a->ra);
++        get_fpr(t1, a->rb);
++        hf(tcg_env, t0, t1, crf);
++        return true;
++    }
++    gen_reset_fpstatus();
+     get_fpr(t0, a->ra);
+     get_fpr(t1, a->rb);
+     helper(tcg_env, t0, t1, crf);
+@@ -276,8 +336,8 @@ static bool do_helper_cmp(DisasContext *ctx, arg_X_bf *a,
+     return true;
+ }
+ 
+-TRANS(FCMPU, do_helper_cmp, gen_helper_FCMPU);
+-TRANS(FCMPO, do_helper_cmp, gen_helper_FCMPO);
++TRANS(FCMPU, do_helper_cmp, gen_helper_FCMPU, gen_helper_HF_FCMPU);
++TRANS(FCMPO, do_helper_cmp, gen_helper_FCMPO, NULL);
+ 
+ /***                         Floating-point move                           ***/
+ 

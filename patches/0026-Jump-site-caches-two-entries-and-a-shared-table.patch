@@ -1,0 +1,371 @@
+From 21d27d7305bc196c34c76d2987fe875710ba0ba3 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:27:13 +0100
+Subject: [PATCH 26/33] Jump site caches: two entries and a shared table
+
+Measured (QEMU_PPC_TB_STATS=1, per-site miss counts resolved to guest
+functions): 97% of site misses were jumps to another target than last
+time; the worst by far is the return of dos.library's raw_FGetC, called
+from an 8x unrolled loop in FRead, so its blr goes to eight addresses in
+turn.
+
+- A site keeps its last two targets (a return alternating between two
+  callers hits).
+- When both miss, generated code checks one direct-mapped table shared
+  by all indirect jumps (4096 entries, by target address), filled by
+  helper_lookup_tb_site and emptied with the sites at tb_flush. Its
+  entries may come from blocks in another CPU state, so a hit also needs
+  the block's cflags, flags and cs_base to equal the jumping block's.
+  QEMU_PPC_TB_TABLE=0 turns the table off.
+- QEMU_PPC_TB_STATS=1 prints why sites miss at exit; with
+  QEMU_PPC_TB_STATS_DIR, a file tbdump.req there makes QEMU write the
+  sites that miss most (guest address of the jump) to tbdump.txt;
+  QEMU_PPC_TB_TRACE_FROM=<addr> logs one site's miss targets.
+
+Against the morning's build (two/three boots each): icons 2.0 -> 1.6 ms,
+FGetC/FPutC 275/283 -> 201/207 ns, Disable+Enable 1.1 -> 1.9 M/s, TLS
+records +30%, cleared allocations +37%, text +25%, lines +16%, listing
++15%, network +14%, file creation and blits +13%, plain CPU work +5%.
+Vividus rig ALL PASSED; full program suite passed (all CRCs).
+
+(cherry picked from commit a7abefe61ae6b1f84fc486f596e964742f677423)
+---
+ accel/tcg/cpu-exec.c   | 110 +++++++++++++++++++++++++++++++++++++++++
+ include/exec/tb-site.h |  32 ++++++++++--
+ target/ppc/translate.c |   1 +
+ tcg/tcg-op.c           |  84 ++++++++++++++++++++++++-------
+ 4 files changed, 205 insertions(+), 22 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index bd051bd0ec..ddc80b2aec 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -454,26 +454,62 @@ TBSite *tb_site_new(void)
+        otherwise "hit" it and run a NULL block */
+     site->pc = TB_SITE_EMPTY;
+     site->tb = NULL;
++    site->pc2 = TB_SITE_EMPTY;
++    site->tb2 = NULL;
+     return site;
+ }
+ 
++TBEntry tb_table[1 << TB_TABLE_BITS];
++
++int tb_table_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("QEMU_PPC_TB_TABLE");
++        on = !(e && *e == '0');
++        for (size_t i = 0; i < ARRAY_SIZE(tb_table); i++) {
++            tb_table[i].pc = TB_SITE_EMPTY;
++        }
++    }
++    return on;
++}
++
+ void tb_site_reset(void)
+ {
++    for (size_t i = 0; i < ARRAY_SIZE(tb_table); i++) {
++        tb_table[i].pc = TB_SITE_EMPTY;
++        tb_table[i].tb = NULL;
++    }
+     if (tb_sites) {
+         memset(tb_sites, 0, tb_sites_used * sizeof(TBSite));
+         for (size_t i = 0; i < tb_sites_used; i++) {
+             tb_sites[i].pc = TB_SITE_EMPTY;
++            tb_sites[i].pc2 = TB_SITE_EMPTY;
+         }
+     }
+     tb_sites_used = 0;
+ }
+ 
++/* QEMU_PPC_TB_STATS=1: why sites miss, printed when QEMU exits */
++static struct {
++    int on;
++    uint64_t empty, other_pc, invalid, gen, same_after, total;
++} tbst = { -1 };
++
++static void tbst_dump(void)
++{
++    fprintf(stderr, "jump sites: %" PRIu64 " misses: empty %" PRIu64 ", other target %" PRIu64
++            ", block invalid %" PRIu64 ", TLB class flushed %" PRIu64 " (same block found again %" PRIu64 ")\n",
++            tbst.total, tbst.empty, tbst.other_pc, tbst.invalid, tbst.gen, tbst.same_after);
++}
++
+ /* as lookup_tb_ptr, filling the site with what it finds */
+ const void *HELPER(lookup_tb_site)(CPUArchState *env, void *ptr)
+ {
+     CPUState *cpu = env_cpu(env);
+     TBSite *site = ptr;
+     TranslationBlock *tb;
++    TranslationBlock *old_tb = NULL;
+ 
+     cpu->neg.can_do_io = true;
+ 
+@@ -484,16 +520,90 @@ const void *HELPER(lookup_tb_site)(CPUArchState *env, void *ptr)
+         cpu_loop_exit(cpu);
+     }
+ 
++    if (tbst.on < 0) {
++        const char *e = getenv("QEMU_PPC_TB_STATS");
++        tbst.on = e && *e == '1';
++        if (tbst.on) {
++            atexit(tbst_dump);
++        }
++    }
++    if (tbst.on) {
++        tbst.total++;
++        site->misses++;
++        static uint64_t trace_from = 1;
++        static int traced;
++        if (trace_from == 1) {
++            const char *e = getenv("QEMU_PPC_TB_TRACE_FROM");
++            trace_from = e ? strtoull(e, NULL, 16) : 0;
++        }
++        if (trace_from && site->from == trace_from && traced < 300) {
++            traced++;
++            fprintf(stderr, "jump site %08" PRIx64 " miss -> %08" PRIx64 " (had %08" PRIx64 ", %08" PRIx64 ")\n",
++                    site->from, (uint64_t)s.pc, site->pc, site->pc2);
++        }
++        /* every 4M misses: with run/tbdump.req present, the sites that
++           miss most go to run/tbdump.txt (guest address of the jump) */
++        if ((tbst.total & ((1 << 22) - 1)) == 0) {
++            const char *dir = getenv("QEMU_PPC_TB_STATS_DIR");
++            g_autofree char *req = g_strdup_printf("%s/tbdump.req", dir ? dir : ".");
++            if (access(req, F_OK) == 0) {
++                g_autofree char *out = g_strdup_printf("%s/tbdump.txt", dir ? dir : ".");
++                FILE *f = fopen(out, "w");
++                unlink(req);
++                for (int k = 0; f && k < 40; k++) {
++                    size_t best = 0;
++                    for (size_t i = 1; i < tb_sites_used; i++) {
++                        if (tb_sites[i].misses > tb_sites[best].misses) {
++                            best = i;
++                        }
++                    }
++                    if (!tb_sites_used || !tb_sites[best].misses) {
++                        break;
++                    }
++                    fprintf(f, "%08" PRIx64 " %" PRIu64 "\n", tb_sites[best].from, tb_sites[best].misses);
++                    tb_sites[best].misses = 0;
++                }
++                if (f) {
++                    fclose(f);
++                }
++            }
++        }
++        if (site->pc == TB_SITE_EMPTY) {
++            tbst.empty++;
++        } else if (site->pc != s.pc && site->pc2 != s.pc) {
++            tbst.other_pc++;
++        } else if (tb_cflags(site->pc == s.pc ? site->tb : site->tb2) & CF_INVALID) {
++            tbst.invalid++;
++        } else {
++            tbst.gen++;
++            old_tb = site->pc == s.pc ? site->tb : site->tb2;
++        }
++    }
+     tb = tb_lookup(cpu, s);
+     if (tb == NULL) {
+         return tcg_code_gen_epilogue;
+     }
++    if (old_tb && old_tb == tb) {
++        tbst.same_after++;
++    }
+     if (!(tb_cflags(tb) & (CF_INVALID | CF_PCREL))) {
+         CPUJumpCache *jc = cpu->tb_jmp_cache;
++        if (site->pc != s.pc) {
++            /* a new target: the last one becomes the second entry */
++            site->pc2 = site->pc;
++            site->tb2 = site->tb;
++            site->genp2 = site->genp;
++            site->gen2 = site->gen;
++        }
+         site->pc = s.pc;
+         site->tb = tb;
+         site->genp = &jc->class_gen[(s.pc >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1)];
+         site->gen = *site->genp;
++        TBEntry *te = &tb_table[(s.pc >> 2) & ((1 << TB_TABLE_BITS) - 1)];
++        te->pc = s.pc;
++        te->tb = tb;
++        te->genp = site->genp;
++        te->gen = site->gen;
+     }
+     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+         log_cpu_exec(s.pc, cpu, tb);
+diff --git a/include/exec/tb-site.h b/include/exec/tb-site.h
+index 24e9e761e9..0c9f9e0bd2 100644
+--- a/include/exec/tb-site.h
++++ b/include/exec/tb-site.h
+@@ -10,9 +10,10 @@
+ #include "exec/translation-block.h"
+ 
+ /*
+- * An indirect jump in translated code remembers where it went last: the
+- * guest address, its translation block and the generation of the TLB class
+- * of that address's page (valid while unchanged). Generated code checks
++ * An indirect jump in translated code remembers where it went last (and
++ * the target before that): the guest address, its translation block and
++ * the generation of the TLB class of that address's page (valid while
++ * unchanged). Generated code checks
+  * pc, the block's CF_INVALID and the generation and jumps straight to the
+  * block; anything else goes through helper_lookup_tb_site(), which looks
+  * the block up as lookup_tb_ptr does and refills the slot.
+@@ -22,8 +23,33 @@ typedef struct TBSite {
+     TranslationBlock *tb;
+     uint64_t *genp;
+     uint64_t gen;
++    /* the target before (a return alternating between two callers, an
++       interface call with two targets): tried when the first misses */
++    uint64_t pc2;
++    TranslationBlock *tb2;
++    uint64_t *genp2;
++    uint64_t gen2;
++    uint64_t from;   /* guest address of the jump (statistics) */
++    uint64_t misses; /* statistics (QEMU_PPC_TB_STATS=1) */
+ } TBSite;
+ 
++/*
++ * Behind every site: one direct-mapped table for all indirect jumps,
++ * indexed by target address, checked in generated code when both of a
++ * site's entries miss (a return to one of eight callers, an unrolled loop
++ * calling one function). Filled by helper_lookup_tb_site, emptied with the
++ * sites (tb_flush). QEMU_PPC_TB_TABLE=0 turns it off.
++ */
++typedef struct TBEntry {
++    uint64_t pc;
++    TranslationBlock *tb;
++    uint64_t *genp;
++    uint64_t gen;
++} TBEntry;
++#define TB_TABLE_BITS 12
++extern TBEntry tb_table[1 << TB_TABLE_BITS];
++int tb_table_on(void);
++
+ /* the pc of an empty slot: not an address a guest can jump to */
+ #define TB_SITE_EMPTY UINT64_MAX
+ 
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index 50148e09fd..5805a9a9f5 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3692,6 +3692,7 @@ static void gen_lookup_site_and_goto_ptr(DisasContext *ctx)
+         gen_lookup_and_goto_ptr(ctx);
+         return;
+     }
++    site->from = ctx->cia;
+     TCGv_i64 pc = tcg_temp_new_i64();
+     tcg_gen_extu_tl_i64(pc, cpu_nip);
+     tcg_gen_lookup_site_and_goto_ptr(site, pc);
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 279fad1481..52d9910c61 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -2626,22 +2626,10 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
+-/*
+- * As tcg_gen_lookup_and_goto_ptr, for an indirect jump with a
+- * site cache (exec/tb-site.h): pc is the target address, as the CPU state
+- * will have it. A hit (same pc, block still valid, its page's TLB class
+- * generation unchanged) jumps straight into the block.
+- */
+-void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
++/* jumps into the entry's block when it is valid for pc; else to miss */
++static void gen_site_entry(TCGv_ptr sp, TCGv_i64 pc, TCGLabel *miss, size_t o_pc, size_t o_tb, size_t o_genp,
++                           size_t o_gen, bool check_flags)
+ {
+-    if (tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR) {
+-        tcg_gen_exit_tb(NULL, 0);
+-        return;
+-    }
+-    plugin_gen_disable_mem_helpers();
+-
+-    TCGv_ptr sp = tcg_constant_ptr(site);
+-    TCGLabel *miss = gen_new_label();
+     TCGv_i64 have = tcg_temp_new_i64();
+     TCGv_ptr tbp = tcg_temp_new_ptr();
+     TCGv_ptr gp = tcg_temp_new_ptr();
+@@ -2650,18 +2638,76 @@ void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
+     TCGv_i64 gb = tcg_temp_new_i64();
+     TCGv_ptr code = tcg_temp_new_ptr();
+ 
+-    tcg_gen_ld_i64(have, sp, offsetof(TBSite, pc));
++    tcg_gen_ld_i64(have, sp, o_pc);
+     tcg_gen_brcond_i64(TCG_COND_NE, have, pc, miss);
+-    tcg_gen_ld_ptr(tbp, sp, offsetof(TBSite, tb));
++    tcg_gen_ld_ptr(tbp, sp, o_tb);
+     tcg_gen_ld_i32(a, tbp, offsetof(TranslationBlock, cflags));
+     tcg_gen_andi_i32(a, a, CF_INVALID);
+     tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
+-    tcg_gen_ld_ptr(gp, sp, offsetof(TBSite, genp));
++    if (check_flags) {
++        /* a shared entry may hold a block made for another CPU state
++           (privilege, MMU): it must be this block's own */
++        TCGv_i32 fl = tcg_temp_new_i32();
++        TCGv_i64 cb = tcg_temp_new_i64();
++        tcg_gen_ld_i32(fl, tbp, offsetof(TranslationBlock, cflags));
++        tcg_gen_brcondi_i32(TCG_COND_NE, fl, tcg_ctx->gen_tb->cflags, miss);
++        tcg_gen_ld_i32(fl, tbp, offsetof(TranslationBlock, flags));
++        tcg_gen_brcondi_i32(TCG_COND_NE, fl, tcg_ctx->gen_tb->flags, miss);
++        tcg_gen_ld_i64(cb, tbp, offsetof(TranslationBlock, cs_base));
++        tcg_gen_brcondi_i64(TCG_COND_NE, cb, tcg_ctx->gen_tb->cs_base, miss);
++    }
++    tcg_gen_ld_ptr(gp, sp, o_genp);
+     tcg_gen_ld_i64(ga, gp, 0);
+-    tcg_gen_ld_i64(gb, sp, offsetof(TBSite, gen));
++    tcg_gen_ld_i64(gb, sp, o_gen);
+     tcg_gen_brcond_i64(TCG_COND_NE, ga, gb, miss);
+     tcg_gen_ld_ptr(code, tbp, offsetof(TranslationBlock, tc.ptr));
+     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(code));
++}
++
++/*
++ * As tcg_gen_lookup_and_goto_ptr, for an indirect jump with a
++ * site cache (exec/tb-site.h): pc is the target address, as the CPU state
++ * will have it. A hit on either of the site's entries, or on the shared
++ * table's entry for pc (same pc, block still valid, its page's TLB class
++ * generation unchanged; for the table also the same block flags) jumps
++ * straight into the block; otherwise helper_lookup_tb_site.
++ */
++void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
++{
++    if (tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR) {
++        tcg_gen_exit_tb(NULL, 0);
++        return;
++    }
++    plugin_gen_disable_mem_helpers();
++
++    TCGv_ptr sp = tcg_constant_ptr(site);
++    TCGLabel *second = gen_new_label();
++    TCGLabel *miss = gen_new_label();
++    TCGv_ptr code = tcg_temp_new_ptr();
++
++    gen_site_entry(sp, pc, second, offsetof(TBSite, pc), offsetof(TBSite, tb), offsetof(TBSite, genp),
++                   offsetof(TBSite, gen), false);
++    gen_set_label(second);
++    if (tb_table_on()) {
++        TCGLabel *table = gen_new_label();
++        gen_site_entry(sp, pc, table, offsetof(TBSite, pc2), offsetof(TBSite, tb2), offsetof(TBSite, genp2),
++                       offsetof(TBSite, gen2), false);
++        gen_set_label(table);
++        /* the shared table: entry (pc >> 2) & mask */
++        TCGv_i64 idx = tcg_temp_new_i64();
++        TCGv_ptr ep = tcg_temp_new_ptr();
++        tcg_gen_shri_i64(idx, pc, 2);
++        tcg_gen_andi_i64(idx, idx, (1 << TB_TABLE_BITS) - 1);
++        QEMU_BUILD_BUG_ON(sizeof(TBEntry) != 32);
++        tcg_gen_shli_i64(idx, idx, 5);
++        tcg_gen_trunc_i64_ptr(ep, idx);
++        tcg_gen_add_ptr(ep, ep, tcg_constant_ptr(tb_table));
++        gen_site_entry(ep, pc, miss, offsetof(TBEntry, pc), offsetof(TBEntry, tb), offsetof(TBEntry, genp),
++                       offsetof(TBEntry, gen), true);
++    } else {
++        gen_site_entry(sp, pc, miss, offsetof(TBSite, pc2), offsetof(TBSite, tb2), offsetof(TBSite, genp2),
++                       offsetof(TBSite, gen2), false);
++    }
+     gen_set_label(miss);
+     gen_helper_lookup_tb_site(code, tcg_env, sp);
+     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(code));

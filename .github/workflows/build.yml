@@ -76,6 +76,12 @@ jobs:
       - name: Build plugin
         run: ./build-qemu-uae-plugin.sh --clean -j "$(nproc)" --output dist/qemu-uae.so
 
+      - name: Test PPC pause, reboot, and idle wakeup
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/ppc-pause.c \
+            -o ppc-pause-test -ldl -pthread
+          ./ppc-pause-test "$PWD/dist/qemu-uae.so"
+
       - name: Package release asset
         run: |
           tar -C dist -cJf "dist/qemu-uae-linux-${{ matrix.arch }}.tar.xz" qemu-uae.so

@@ -133,6 +133,24 @@ cmake -B build-amiberry \
 
 Amiberry validates the plugin major API version exactly and requires minor version `3.8` or newer.
 
+## PowerPC execution options
+
+The WinUAE PPC optimizations by [orgin](https://github.com/orgin) are on by
+default where supported. Set these environment variables before starting
+Amiberry. Use `=0` to disable a path when comparing performance or diagnosing
+a guest regression.
+
+| Variable | What it controls |
+| --- | --- |
+| `QEMU_PPC_TB_SITES`, `QEMU_PPC_TB_SITES_DIRECT`, `QEMU_PPC_TB_TABLE` | Cached indirect and cross-page branch targets and the shared fallback table. |
+| `QEMU_PPC_TLB_CLASSES` | Invalidate one TLB congruence class on `tlbie` instead of flushing the whole TLB on the 604e. |
+| `QEMU_PPC_CR_FUSE`, `QEMU_PPC_SO_FLAG` | Fuse a compare with its branch and carry XER's summary-overflow bit in the translation key. |
+| `QEMU_PPC_IDLE` | Sleep in a `b .` loop when external interrupts are enabled. |
+| `QEMU_PPC_HARDFLOAT`, `QEMU_PPC_FPCONV` | Use the host FPU and inline single-precision load/store conversions on supported hosts. Use `=check` to compare with the reference implementation and abort on a mismatch. |
+| `QEMU_PPC_FAST_SC` | Deliver system calls from translated code on G3 and G4. This does not affect the standard 603e and 604e accelerator models. |
+
+`QEMU_PPC_TB_STATS=1` reports branch-cache counters at process exit.
+
 ## Patch Deck
 
 The ordered patch files in `patches/` are applied to the clean QEMU 11.1.4 release tarball. The build script checks its pinned SHA-256; `patches/README.md` explains each patch and identifies the Windows-only build patches. Keep patch filenames ordered and deterministic. The deck is maintained downstream, so do not replace it wholesale with another branch's patch directory: rebase patches selectively and retain the platform-specific and PPC JIT fixes.

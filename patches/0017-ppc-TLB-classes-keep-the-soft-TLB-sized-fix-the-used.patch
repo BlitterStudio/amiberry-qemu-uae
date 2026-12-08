@@ -1,0 +1,125 @@
+From b8da2d3778f3ec2a45eed98cf81cd6a60277c9e3 Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Sun, 29 Nov 2026 20:03:00 +0100
+Subject: [PATCH 17/33] ppc TLB classes: keep the soft TLB sized; fix the
+ used-entry count
+
+QEMU resizes the soft TLB only on a full flush, which class flushes made
+rare, so the table kept whatever size it last had. In a small direct-mapped
+table two buffers at certain distances evict each other on every access and
+copies run through the victim TLB 3-10x slower. During class flushes the
+table now stays at least 1024 entries (QEMU_PPC_TLB_MIN_BITS) and grows by
+QEMU's own rule (use rate above 70%).
+
+Victim TLB entries are not in n_used_entries (moving an entry there already
+takes it off), so the class flush no longer subtracts them; a count larger
+than the table is recounted.
+
+(cherry picked from commit 48728885bbdba7bbf3ff4e4bf7bafd60eb8f37c7)
+---
+ accel/tcg/cputlb.c | 77 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 733a1de190..9acf1f2493 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -564,6 +564,50 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+  * The calling CPU only.
+  */
+ #define TLB_CLASS_BITS 6
++
++/* QEMU_PPC_TLB_MIN_BITS: smallest table while class flushes are used
++   (default 10: 1024 entries, a 4 MB span; 16 entries per class) */
++static size_t tlb_class_min_entries(void)
++{
++    static size_t min;
++    if (!min) {
++        const char *e = getenv("QEMU_PPC_TLB_MIN_BITS");
++        int bits = e ? atoi(e) : 10;
++        bits = MAX(MIN(bits, CPU_TLB_DYN_MAX_BITS), CPU_TLB_DYN_MIN_BITS);
++        min = (size_t)1 << bits;
++    }
++    return min;
++}
++
++/* a new, larger table for @mmu_idx (empty: a full flush of that index) */
++static void tlb_class_grow_locked(CPUState *cpu, int mmu_idx, int64_t now)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
++    size_t old_size = tlb_n_entries(fast);
++    size_t new_size = MAX(old_size, tlb_class_min_entries());
++
++    if (desc->window_max_entries * 100 / new_size > 70) {
++        new_size = MIN(new_size << 1, (size_t)1 << CPU_TLB_DYN_MAX_BITS);
++    }
++    if (new_size != old_size) {
++        CPUTLBEntry *t = g_try_new(CPUTLBEntry, new_size);
++        CPUTLBEntryFull *full = g_try_new(CPUTLBEntryFull, new_size);
++        if (t && full) {
++            g_free(fast->table);
++            g_free(desc->fulltlb);
++            fast->table = t;
++            desc->fulltlb = full;
++            fast->mask = (new_size - 1) << CPU_TLB_ENTRY_BITS;
++        } else {
++            g_free(t);
++            g_free(full);
++        }
++    }
++    tlb_window_reset(desc, now, 0);
++    tlb_mmu_flush_locked(desc, fast);
++}
++
+ void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
+ {
+     int64_t now = get_clock_realtime();
+@@ -584,6 +628,36 @@ void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
+             tlb_flush_one_mmuidx_locked(cpu, midx, now);
+             continue;
+         }
++        /*
++         * QEMU sizes the table only on full flushes, which are now rare: the
++         * table would keep whatever size it last had. A small direct-mapped
++         * table makes two buffers whose distance is a multiple of its span
++         * evict each other on every access (a copy then runs through the
++         * victim TLB, many times slower). So the table is kept at least
++         * tlb_class_min_entries() large, and grows by QEMU's own rule (use
++         * rate above 70% in the window) through a full flush of this index.
++         */
++        if (unlikely(d->n_used_entries > n)) {
++            /* the count went below zero (QEMU's page flushes also take
++               victim entries off it): count again */
++            size_t used = 0;
++            for (size_t i = 0; i < n; i++) {
++                used += !tlb_entry_is_empty(&f->table[i]);
++            }
++            d->n_used_entries = used;
++            d->window_max_entries = MIN(d->window_max_entries, n);
++        }
++        if (d->n_used_entries > d->window_max_entries) {
++            d->window_max_entries = d->n_used_entries;
++        }
++        if (n < tlb_class_min_entries() ||
++            (d->window_max_entries * 100 / n > 70 && n < ((size_t)1 << CPU_TLB_DYN_MAX_BITS))) {
++            tlb_class_grow_locked(cpu, midx, now);
++            continue;
++        }
++        if (now > d->window_begin_ns + 100 * 1000 * 1000) {
++            tlb_window_reset(d, now, d->n_used_entries);
++        }
+         /* the table index is the low bits of the page number */
+         for (unsigned c = 0; c < nclass; c++) {
+             if (!((classes >> c) & 1)) {
+@@ -608,8 +682,9 @@ void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
+                 }
+             }
+             if (hit) {
++                /* victim entries are not in n_used_entries (moving an entry
++                   there already took it off) */
+                 memset(e, -1, sizeof(*e));
+-                tlb_n_used_entries_dec(cpu, midx);
+             }
+         }
+     }

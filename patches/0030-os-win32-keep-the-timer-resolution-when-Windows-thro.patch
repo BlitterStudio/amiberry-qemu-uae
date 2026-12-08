@@ -1,0 +1,87 @@
+From 54919f19ee58d8881e7e533ec9c3293cf34427e3 Mon Sep 17 00:00:00 2001
+From: Richard Gibbs <rich_gibbs@hotmail.com>
+Date: Thu, 3 Dec 2026 16:09:11 +0000
+Subject: [PATCH 30/33] os-win32: keep the timer resolution when Windows
+ throttles the process
+
+QEMU asks for the finest timer resolution with timeBeginPeriod() in
+os_setup_early_signal_handling(). Windows 11 may ignore that request
+for a process it power-throttles. Every timed wait in the main loop
+then lasts one default timer period, 15.625 ms, however short it was
+asked to be: guest timers, and with virgl but no EGL display (Windows)
+every virtio-gpu fence, which QEMU polls.
+
+Measured on Windows 11 with an AmigaOne guest (timer.device waits of
+1 ms, a virtio-gpu fence round trip): without this change the waits
+took 15.6 ms on average whenever Windows applied the throttling, from
+the start of a run or later in it; with it, 1.9-2.7 ms in every run,
+and the fence round trip 2.3-2.5 ms instead of 15.4 ms. A host test
+program shows the same: Sleep(1), WaitForSingleObject and g_poll with
+a 1 ms timeout take 15.6 ms after timeBeginPeriod(1) alone, and about
+1.5 ms once the process opts out.
+
+Opt out of that throttling with SetProcessInformation(
+ProcessPowerThrottling) and PROCESS_POWER_THROTTLING_IGNORE_TIMER_
+RESOLUTION in the control mask and clear in the state mask. QEMU builds
+for the Windows 8 API, where neither is declared, so the call is looked
+up at run time and the values are defined locally. A Windows that does
+not know the class fails the call, which changes nothing.
+
+(cherry picked from commit 42041545ea128c7861597749b5e4cfc2584128e7)
+---
+ os-win32.c | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/os-win32.c b/os-win32.c
+index c1bff808b4..844269fca2 100644
+--- a/os-win32.c
++++ b/os-win32.c
+@@ -47,11 +47,48 @@ static void os_undo_timer_resolution(void)
+     timeEndPeriod(mm_tc.wPeriodMin);
+ }
+ 
++/*
++ * Windows 11 may ignore timeBeginPeriod() for a process it
++ * power-throttles, and every timed wait then takes the default timer
++ * period (15.625 ms) however short it is asked to be. Opt out of that
++ * (PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION with the state bit
++ * clear), so the resolution requested above is kept. The call is looked
++ * up at run time: QEMU builds for the Windows 8 API, and a Windows
++ * without this class just fails the call, which changes nothing.
++ */
++typedef struct {
++    ULONG Version;
++    ULONG ControlMask;
++    ULONG StateMask;
++} QemuPowerThrottlingState;
++
++#define QEMU_PROCESS_POWER_THROTTLING 4             /* ProcessPowerThrottling */
++#define QEMU_POWER_THROTTLING_VERSION 1
++#define QEMU_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
++
++static void os_keep_timer_resolution(void)
++{
++    typedef BOOL (WINAPI *SetProcessInformationFn)(HANDLE, int, LPVOID, DWORD);
++    QemuPowerThrottlingState state = {
++        .Version = QEMU_POWER_THROTTLING_VERSION,
++        .ControlMask = QEMU_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
++        .StateMask = 0,
++    };
++    SetProcessInformationFn set_info = (SetProcessInformationFn)
++        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
++
++    if (set_info) {
++        set_info(GetCurrentProcess(), QEMU_PROCESS_POWER_THROTTLING,
++                 &state, sizeof(state));
++    }
++}
++
+ void os_setup_early_signal_handling(void)
+ {
+     SetConsoleCtrlHandler(qemu_ctrl_handler, TRUE);
+     timeGetDevCaps(&mm_tc, sizeof(mm_tc));
+     timeBeginPeriod(mm_tc.wPeriodMin);
++    os_keep_timer_resolution();
+     atexit(os_undo_timer_resolution);
+ }
+ 

@@ -1,0 +1,219 @@
+Subject: [PATCH 34] uae: wake the PPC idle branch on a host JIT flush
+
+The m68k can rewrite PPC code in shared RAM without a QEMU memory
+access. If the branch being replaced parked the vCPU, a plain cpu_exit()
+does not make it runnable. Treat a pending UAE JIT flush as work only for
+synthetic branch idle, not for PPC architectural low-power states.
+
+Publish the idle flag and flush request with paired barriers so either
+the helper sees the flush or the host schedules a wake. The bottom half
+kicks with the BQL held so the wake cannot be lost between the scheduler's
+idle check and its wait. The host caller still does not take the BQL, and
+the actual flush stays synchronous on the vCPU. Acquire the host's code
+writes when consuming the request.
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1159,7 +1159,7 @@
+              * TB. This is the one place in QEMU 11 a synchronous flush is legal.
+              */
+             if (qatomic_read(&uae_flush_requested)) {
+-                qatomic_set(&uae_flush_requested, 0);
++                qatomic_xchg(&uae_flush_requested, 0);
+                 tlb_flush(cpu);
+                 tb_flush__exclusive_or_serial();
+                 last_tb = NULL;
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1419,6 +1419,10 @@
+      * special way (such as routing some resume causes to 0x100, i.e. sreset).
+      */
+     bool resume_as_sreset;
++#ifdef QEMU_UAE
++    /* A synthetic idle branch, not an architectural low-power state. */
++    bool uae_idle_branch;
++#endif
+ 
+     /*
+      * On powernv, quiesced means the CPU has been stopped using PC direct
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -46,6 +46,9 @@
+ #include "internal.h"
+ #include "spr_common.h"
+ #include "power8-pmu.h"
++#ifdef QEMU_UAE
++#include "uae/qemu-uae.h"
++#endif
+ #ifndef CONFIG_USER_ONLY
+ #include "hw/core/boards.h"
+ #include "hw/intc/intc.h"
+@@ -7226,8 +7229,25 @@
+ #ifndef CONFIG_USER_ONLY
+ static bool ppc_cpu_has_work(CPUState *cs)
+ {
++#ifdef QEMU_UAE
++    if (qatomic_read(&cpu_env(cs)->uae_idle_branch) &&
++        qatomic_read(&uae_flush_requested)) {
++        return true;
++    }
++#endif
+     return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+ }
++
++#if defined(QEMU_UAE) && defined(CONFIG_TCG)
++static bool ppc_uae_cpu_exec_halt(CPUState *cs)
++{
++    if (!ppc_cpu_has_work(cs)) {
++        return false;
++    }
++    qatomic_set(&cpu_env(cs)->uae_idle_branch, false);
++    return true;
++}
++#endif
+ #endif /* !CONFIG_USER_ONLY */
+ 
+ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+@@ -7294,6 +7314,9 @@
+ 
+     /* clean any pending stop state */
+     env->resume_as_sreset = 0;
++#ifdef QEMU_UAE
++    qatomic_set(&env->uae_idle_branch, false);
++#endif
+ #endif
+     hreg_compute_hflags(env);
+     env->reserve_addr = (target_ulong)-1ULL;
+@@ -7498,7 +7521,11 @@
+   .tlb_fill = ppc_cpu_tlb_fill,
+   .pointer_wrap = ppc_pointer_wrap,
+   .cpu_exec_interrupt = ppc_cpu_exec_interrupt,
++#ifdef QEMU_UAE
++  .cpu_exec_halt = ppc_uae_cpu_exec_halt,
++#else
+   .cpu_exec_halt = ppc_cpu_has_work,
++#endif
+   .cpu_exec_reset = cpu_reset,
+   .do_interrupt = ppc_cpu_do_interrupt,
+   .cpu_exec_enter = ppc_cpu_exec_enter,
+diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
+--- a/target/ppc/tcg-excp_helper.c
++++ b/target/ppc/tcg-excp_helper.c
+@@ -30,6 +30,9 @@
+ #include "internal.h"
+ #include "cpu.h"
+ #include "trace.h"
++#ifdef QEMU_UAE
++#include "uae/qemu-uae.h"
++#endif
+ 
+ /*****************************************************************************/
+ /* Exceptions processing helpers */
+@@ -511,17 +514,26 @@
+ }
+ 
+ /*
+- * "b ." with external interrupts enabled: nothing but an interrupt can end
+- * it, so the CPU halts until one is pending (ppc_cpu_has_work); env->nip
+- * is the branch, which runs again when the CPU wakes and the interrupt is
+- * taken first. With interrupts disabled it really is an endless loop and
+- * spins as before.
++ * "b ." with external interrupts enabled can sleep until the CPU has
++ * work again. With interrupts disabled it still spins as before.
++ * The UAE host can also rewrite the branch outside PPC memory accesses.
+  */
+ void helper_idle_branch(CPUPPCState *env)
+ {
+     CPUState *cs = env_cpu(env);
+ 
+     if ((env->msr >> MSR_EE) & 1 && !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
++#ifdef QEMU_UAE
++        /*
++         * Pair with ppc_cpu_flush_jit(): either see its request here or it
++         * sees the idle flag and schedules a wake under the BQL.
++         */
++        qatomic_set_mb(&env->uae_idle_branch, true);
++        if (qatomic_read(&uae_flush_requested)) {
++            qatomic_set(&env->uae_idle_branch, false);
++            cpu_loop_exit_noexc(cs);
++        }
++#endif
+         cs->halted = 1;
+         cs->exception_index = EXCP_HLT;
+         cpu_loop_exit(cs);
+diff --git a/uae/qemu-uae.h b/uae/qemu-uae.h
+--- a/uae/qemu-uae.h
++++ b/uae/qemu-uae.h
+@@ -20,6 +20,7 @@
+ 
+ /* qemu-uae-cpu.c */
+ 
++extern int uae_flush_requested;
+ bool qemu_uae_main_loop_should_exit(void);
+ 
+ /* qemu-uae-main.c */
+diff --git a/uae/qemu-uae-cpu.c b/uae/qemu-uae-cpu.c
+--- a/uae/qemu-uae-cpu.c
++++ b/uae/qemu-uae-cpu.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qemu/timer.h"
+@@ -50,6 +51,7 @@
+     PowerPCCPU *cpu;
+     int cpu_state;
+     QemuThread pause_thread;
++    QEMUBH *idle_wake_bh;
+     uint32_t hid1;
+ } state;
+ 
+@@ -139,6 +141,15 @@
+     return true;
+ }
+ 
++static void ppc_cpu_wake_idle(void *opaque)
++{
++    /* Serialize the kick with the vCPU's idle check and wait. */
++    assert(bql_locked());
++    if (qatomic_read(&uae_flush_requested)) {
++        qemu_cpu_kick(opaque);
++    }
++}
++
+ static bool initialize(const char *model)
+ {
+     static bool initialized = false;
+@@ -157,6 +168,7 @@
+ 
+     /* Doesn't really do anything except in KVM mode */
+     cpu_synchronize_all_post_init();
++    state.idle_wake_bh = qemu_bh_new(ppc_cpu_wake_idle, CPU(state.cpu));
+ 
+     /* Exception vector base at 0xfff00000, instead of 0x00000000 */
+     hreg_store_msr(state.env, 1 << MSR_EP, 0);
+@@ -414,7 +426,7 @@
+ 
+ void PPCAPI ppc_cpu_flush_jit(void)
+ {
+-    qatomic_set(&uae_flush_requested, 1);
++    qatomic_set_mb(&uae_flush_requested, 1);
+     /*
+      * Kick the PPC vcpu out of any direct-chained TB run. Setting the flag
+      * alone is not enough: QEMU patches directly-chained TBs to jump to each
+@@ -426,6 +438,9 @@
+      */
+     if (state.cpu) {
+         cpu_exit(CPU(state.cpu));
++        if (qatomic_read(&state.env->uae_idle_branch)) {
++            qemu_bh_schedule(state.idle_wake_bh);
++        }
+     }
+ }
+ 
