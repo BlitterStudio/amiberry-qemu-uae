@@ -3,15 +3,14 @@
 The QEMU-UAE integration patches originated from `reinauer/uae-ppc-plugin` commit
 `f0eac22850ecedd1f874ee16d6ea06609be182cc`; this repository maintains its own
 ordered deck, including downstream Windows-linking and PPC JIT-flush fixes.
-They are applied to the official QEMU 11.1.3 release archive:
+They are applied to the official QEMU 11.1.4 release archive:
 
 ```text
-https://download.qemu.org/qemu-11.1.3.tar.xz
-SHA-256: 5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22
+https://download.qemu.org/qemu-11.1.4.tar.xz
+SHA-256: 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
 ```
 
-The archive signature is published alongside it as `qemu-11.1.3.tar.xz.sig`;
-it was verified with QEMU's published release key during this update. The build
+The archive signature (`qemu-11.1.4.tar.xz.sig`) was verified against [QEMU's published release key](https://www.qemu.org/download/#source). The build
 script verifies the pinned archive SHA-256 before extraction.
 
 | Patch | Purpose | Scope |
@@ -27,6 +26,7 @@ script verifies the pinned archive SHA-256 before extraction.
 | `0009` | Exports `ppc_cpu_flush_jit()` to notify QEMU of PPC code changes. | Runtime correctness |
 | `0010` | Performs the requested TLB/TB flush at a safe PPC vCPU execution point. | Runtime correctness |
 | `0011` | Keeps one RAMBlock per mapped region and retains retired mappings until readers release them. | Runtime correctness |
+| `0012` | Uses the CRT's `_setjmpex` on Windows ARM64 after mingw-w64 removed `__mingw_setjmp`. | Windows build |
 
 Patches `0001`–`0006` provide the plugin integration and guest compatibility;
 `0007`–`0008` are needed only for static Windows builds. `0009`–`0011` keep PPC
