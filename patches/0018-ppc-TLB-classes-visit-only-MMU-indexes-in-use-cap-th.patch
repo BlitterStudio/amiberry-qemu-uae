@@ -1,0 +1,83 @@
+From 71fa93c17aafe7e1efe9446301a6d05ba1b6c03b Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Sun, 29 Nov 2026 21:39:41 +0100
+Subject: [PATCH 18/33] ppc TLB classes: visit only MMU indexes in use; cap the
+ table size
+
+PPC has 22 MMU indexes. The class flush walked all of them on every flush
+and grew unused tables to the 1024-entry minimum. It now visits only the
+indexes that hold entries (tlb.c.dirty), and keeps the table at most
+4096 entries (64 per class) while class flushes are used
+(QEMU_PPC_TLB_MAX_BITS, default 12).
+
+The class flush went from about 20% to 7% of QEMU's time during file and
+network transfers in AmigaOS 4; transfers got 10-25% faster.
+
+(cherry picked from commit 36034c3d2407656e237205d317952be5f14a2e4b)
+---
+ accel/tcg/cputlb.c | 30 +++++++++++++++++++++++++-----
+ 1 file changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 9acf1f2493..c77060eb61 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -579,16 +579,31 @@ static size_t tlb_class_min_entries(void)
+     return min;
+ }
+ 
+-/* a new, larger table for @mmu_idx (empty: a full flush of that index) */
++/* QEMU_PPC_TLB_MAX_BITS: largest table while class flushes are used
++   (default 12: 4096 entries, 64 per class to clear) */
++static size_t tlb_class_max_entries(void)
++{
++    static size_t max;
++    if (!max) {
++        const char *e = getenv("QEMU_PPC_TLB_MAX_BITS");
++        int bits = e ? atoi(e) : 12;
++        bits = MAX(MIN(bits, CPU_TLB_DYN_MAX_BITS), CPU_TLB_DYN_MIN_BITS);
++        max = MAX((size_t)1 << bits, tlb_class_min_entries());
++    }
++    return max;
++}
++
++/* a new table for @mmu_idx between the class minimum and maximum, larger
++   when it was used above 70% (empty: a full flush of that index) */
+ static void tlb_class_grow_locked(CPUState *cpu, int mmu_idx, int64_t now)
+ {
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+     size_t old_size = tlb_n_entries(fast);
+-    size_t new_size = MAX(old_size, tlb_class_min_entries());
++    size_t new_size = MIN(MAX(old_size, tlb_class_min_entries()), tlb_class_max_entries());
+ 
+     if (desc->window_max_entries * 100 / new_size > 70) {
+-        new_size = MIN(new_size << 1, (size_t)1 << CPU_TLB_DYN_MAX_BITS);
++        new_size = MIN(new_size << 1, tlb_class_max_entries());
+     }
+     if (new_size != old_size) {
+         CPUTLBEntry *t = g_try_new(CPUTLBEntry, new_size);
+@@ -618,7 +633,12 @@ void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
+         return;
+     }
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    /* only the MMU indexes that hold entries (PPC has 22; a few are used) */
++    MMUIdxMap in_use = cpu->neg.tlb.c.dirty;
+     for (int midx = 0; midx < NB_MMU_MODES; midx++) {
++        if (!(in_use & (1 << midx))) {
++            continue;
++        }
+         CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+         CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+         size_t n = tlb_n_entries(f);
+@@ -650,8 +670,8 @@ void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
+         if (d->n_used_entries > d->window_max_entries) {
+             d->window_max_entries = d->n_used_entries;
+         }
+-        if (n < tlb_class_min_entries() ||
+-            (d->window_max_entries * 100 / n > 70 && n < ((size_t)1 << CPU_TLB_DYN_MAX_BITS))) {
++        if (n < tlb_class_min_entries() || n > tlb_class_max_entries() ||
++            (d->window_max_entries * 100 / n > 70 && n < tlb_class_max_entries())) {
+             tlb_class_grow_locked(cpu, midx, now);
+             continue;
+         }

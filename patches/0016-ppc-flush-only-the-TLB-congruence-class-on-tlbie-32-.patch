@@ -1,0 +1,259 @@
+From ea596423ff560176e235b67c007a636c957e73a7 Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Sun, 29 Nov 2026 17:16:39 +0100
+Subject: [PATCH 16/33] ppc: flush only the TLB congruence class on tlbie
+ (32-bit hash MMU)
+
+QEMU turned every tlbie on POWERPC_MMU_32B into a full TLB and jump
+cache flush; AmigaOS 4 issues about 20k of them a second. tlbie now
+records the class (page number & 63, as on the 64-set G3/G4 TLB) and
+check_tlb_flush clears only those classes: every 64th fast-TLB entry per
+MMU index plus matching victim entries, and per-class generation
+counters invalidate the jump cache. SMP, local flush requests, large
+pages and small tables still take a full flush. QEMU_PPC_TLB_CLASSES=0
+turns it off.
+
+(cherry picked from commit 1f71e4d8441e69514a7a7a41afe68bddb1c29a0b)
+---
+ accel/tcg/cpu-exec.c     |  5 +++
+ accel/tcg/cputlb.c       | 82 ++++++++++++++++++++++++++++++++++++++++
+ accel/tcg/tb-jmp-cache.h | 10 +++++
+ include/exec/cputlb.h    |  2 +
+ target/ppc/cpu.h         |  2 +
+ target/ppc/helper_regs.c | 25 ++++++++++++
+ target/ppc/mmu_helper.c  |  7 +++-
+ 7 files changed, 132 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 9185a066aa..9099b5ccf2 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -253,6 +253,8 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+     tb = qatomic_read(&jc->array[hash].tb);
+     if (likely(tb &&
+                jc->array[hash].pc == s.pc &&
++               jc->array[hash].gen ==
++                   jc->class_gen[(s.pc >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1)] &&
+                tb->cs_base == s.cs_base &&
+                tb->flags == s.flags &&
+                tb_cflags(tb) == s.cflags)) {
+@@ -265,6 +267,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+     }
+ 
+     jc->array[hash].pc = s.pc;
++    jc->array[hash].gen = jc->class_gen[(s.pc >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1)];
+     qatomic_set(&jc->array[hash].tb, tb);
+ 
+ hit:
+@@ -1000,6 +1003,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 h = tb_jmp_cache_hash_func(s.pc);
+                 jc = cpu->tb_jmp_cache;
+                 jc->array[h].pc = s.pc;
++                jc->array[h].gen =
++                    jc->class_gen[(s.pc >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1)];
+                 qatomic_set(&jc->array[h].tb, tb);
+             }
+ 
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dc83f3bad8..733a1de190 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -554,6 +554,88 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+     tb_jmp_cache_clear_page(cpu, addr);
+ }
+ 
++/*
++ * Flush whole TLB congruence classes, like the
++ * tlbie of 32-bit PowerPC CPUs with a 64-set TLB (G3, G4): every page whose
++ * page number has its low 6 bits in @classes (bit n = class n) is flushed
++ * from every MMU index of @cpu, the victim TLB and the jump cache. Much
++ * cheaper than tlb_flush(), which an OS doing many tlbie (AmigaOS 4: about
++ * 20,000 a second during file I/O) otherwise pays for every time.
++ * The calling CPU only.
++ */
++#define TLB_CLASS_BITS 6
++void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
++{
++    int64_t now = get_clock_realtime();
++    const unsigned nclass = 1u << TLB_CLASS_BITS;
++
++    assert_cpu_is_self(cpu);
++    if (!classes) {
++        return;
++    }
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    for (int midx = 0; midx < NB_MMU_MODES; midx++) {
++        CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
++        CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
++        size_t n = tlb_n_entries(f);
++
++        if (d->large_page_addr != (vaddr)-1 || n < nclass) {
++            /* large pages span classes; a small table mixes them */
++            tlb_flush_one_mmuidx_locked(cpu, midx, now);
++            continue;
++        }
++        /* the table index is the low bits of the page number */
++        for (unsigned c = 0; c < nclass; c++) {
++            if (!((classes >> c) & 1)) {
++                continue;
++            }
++            for (size_t i = c; i < n; i += nclass) {
++                CPUTLBEntry *e = &f->table[i];
++                if (!tlb_entry_is_empty(e)) {
++                    memset(e, -1, sizeof(*e));
++                    tlb_n_used_entries_dec(cpu, midx);
++                }
++            }
++        }
++        for (int k = 0; k < CPU_VTLB_SIZE; k++) {
++            CPUTLBEntry *e = &d->vtable[k];
++            uint64_t a[3] = { e->addr_read, tlb_addr_write(e), e->addr_code };
++            bool hit = false;
++            for (int j = 0; j < 3; j++) {
++                if (a[j] != (uint64_t)-1 &&
++                    ((classes >> ((a[j] >> TARGET_PAGE_BITS) & (nclass - 1))) & 1)) {
++                    hit = true;
++                }
++            }
++            if (hit) {
++                memset(e, -1, sizeof(*e));
++                tlb_n_used_entries_dec(cpu, midx);
++            }
++        }
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++
++    /*
++     * jump cache: entries of a flushed class, and of the class before it (a
++     * block can run on into the next page), go stale by a new generation
++     */
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++    if (jc) {
++        bool wrapped = false;
++        for (unsigned c = 0; c < nclass; c++) {
++            if ((classes >> c) & 1) {
++                wrapped |= ++jc->class_gen[c] == 0;
++                wrapped |= ++jc->class_gen[(c - 1) & (nclass - 1)] == 0;
++            }
++        }
++        if (unlikely(wrapped)) {
++            for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++                qatomic_set(&jc->array[i].tb, NULL);
++            }
++        }
++    }
++}
++
+ /**
+  * tlb_flush_page_by_mmuidx_async_1:
+  * @cpu: cpu on which to flush
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c3a505e394..70c6c02b97 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -22,12 +22,22 @@
+  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
+  * CF_PCREL, but it's used always for simplicity.
+  */
++/*
++ * An entry is only valid while the generation of its
++ * page's TLB class (page number & 63) is still the one it was stored with;
++ * tlb_flush_page_classes() bumps the generation instead of scanning the
++ * array. See tb_jmp_class().
++ */
++#define TB_JMP_CLASSES 64
++
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
++        uint32_t gen;
+     } array[TB_JMP_CACHE_SIZE];
++    uint32_t class_gen[TB_JMP_CLASSES];
+ } CPUJumpCache;
+ 
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index f7f7020382..fb0b726d42 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -125,6 +125,8 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr);
+  * use one of the other functions for efficiency.
+  */
+ void tlb_flush(CPUState *cpu);
++/* Flush 64-set TLB congruence classes (see cputlb.c) */
++void tlb_flush_page_classes(CPUState *cpu, uint64_t classes);
+ 
+ /**
+  * tlb_flush_all_cpus_synced:
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index cbd5964b1a..f56a2ec283 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1340,8 +1340,10 @@ struct CPUArchState {
+     bool kvm_sw_tlb; /* non-zero if KVM SW TLB API is active */
+ #endif /* CONFIG_KVM */
+     uint32_t tlb_need_flush; /* Delayed flush needed */
++    uint64_t tlb_flush_classes; /* TLB classes tlbie flushes */
+ #define TLB_NEED_LOCAL_FLUSH   0x1
+ #define TLB_NEED_GLOBAL_FLUSH  0x2
++#define TLB_NEED_CLASS_FLUSH   0x4 /* Only tlb_flush_classes */
+ #endif
+ 
+     /* Other registers */
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index acf74c543a..122f51c137 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -377,6 +377,31 @@ void check_tlb_flush(CPUPPCState *env, bool global)
+ {
+     CPUState *cs = env_cpu(env);
+ 
++    /*
++     * tlbie of the 32-bit hash MMU asks for its congruence class
++     * only. On a machine with one CPU nothing more is needed, also for a
++     * "global" tlbie; with more CPUs, or when a full flush is wanted for
++     * another reason, everything is flushed as before.
++     */
++    if (env->tlb_need_flush & TLB_NEED_CLASS_FLUSH) {
++        static int classes_on = -1; /* QEMU_PPC_TLB_CLASSES=0: full flushes */
++        if (classes_on < 0) {
++            const char *e = getenv("QEMU_PPC_TLB_CLASSES");
++            classes_on = !e || atoi(e) != 0;
++        }
++        bool one_cpu = first_cpu == cs && !CPU_NEXT(cs);
++        if (classes_on && one_cpu && !(env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH)) {
++            tlb_flush_page_classes(cs, env->tlb_flush_classes);
++            env->tlb_flush_classes = 0;
++            env->tlb_need_flush &= ~(TLB_NEED_CLASS_FLUSH | TLB_NEED_GLOBAL_FLUSH);
++            return;
++        }
++        /* fall back to the full flush */
++        env->tlb_need_flush &= ~TLB_NEED_CLASS_FLUSH;
++        env->tlb_flush_classes = 0;
++        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
++    }
++
+     /* Handle global flushes first */
+     if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
+         env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index ac60705402..d0eb9a0408 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -312,8 +312,13 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
+          * the geometry of their TLBs and some OSes take that into
+          * account, we just mark the TLB to be flushed later (context
+          * synchronizing event or sync instruction on 32-bit).
++         *
++         * Only the class is flushed later (the
++         * 64-set TLBs of the G3/G4 index by EA bits 12-17), not the whole
++         * TLB: AmigaOS 4 does about 20,000 tlbie a second during file I/O.
+          */
+-        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
++        env->tlb_need_flush |= TLB_NEED_CLASS_FLUSH;
++        env->tlb_flush_classes |= 1ull << ((addr >> TARGET_PAGE_BITS) & 63);
+         break;
+     default:
+         /* Should never reach here with other MMU models */

@@ -1,0 +1,64 @@
+From a858a40d689da64bf72b0e9ae4c18c86e53a1611 Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Sun, 29 Nov 2026 22:26:24 +0100
+Subject: [PATCH 19/33] ppc: ppc_maybe_interrupt without the BQL when nothing
+ is pending
+
+ppc_maybe_interrupt runs on every exception entry, rfi and mtmsr and took
+the BQL each time; AmigaOS 4 does well over 100,000 of those a second
+(it uses sc as a kernel primitive). When no interrupt is pending and no
+hard interrupt is requested there is nothing to raise or clear, so it now
+returns without the lock. Every change to pending_interrupts goes through
+ppc_set_irq, which runs the check again under the BQL; a full barrier on
+both sides (pending store / MSR load and MSR store / pending load) keeps a
+new interrupt from being missed.
+
+Small-file copies in AmigaOS 4 got about 24% faster.
+
+(cherry picked from commit 82d292933009744a5ff73bcd09255411a88171f8)
+---
+ hw/ppc/ppc.c             |  2 ++
+ target/ppc/excp_helper.c | 17 +++++++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index b123b4cc1c..4572fa744a 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -59,6 +59,8 @@ void ppc_set_irq(PowerPCCPU *cpu, int irq, int level)
+     }
+ 
+     if (old_pending != env->pending_interrupts) {
++        /* pairs with the barrier in ppc_maybe_interrupt's fast path */
++        smp_mb();
+         ppc_maybe_interrupt(env);
+         if (kvm_enabled()) {
+             kvmppc_set_interrupt(cpu, irq, level);
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 895127fb2e..3b755b0ab0 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -2300,6 +2300,23 @@ static int ppc_next_unmasked_interrupt(CPUPPCState *env)
+ void ppc_maybe_interrupt(CPUPPCState *env)
+ {
+     CPUState *cs = env_cpu(env);
++
++    /*
++     * Fast path without the BQL: nothing pending and no hard interrupt
++     * requested, so there is nothing to raise or clear. This runs on every
++     * exception entry, rfi and mtmsr; AmigaOS 4 does well over 100,000 of
++     * those a second. Every change to pending_interrupts goes through
++     * ppc_set_irq, which runs this check again under the BQL after a full
++     * barrier; the barrier here pairs with it, so a new interrupt is never
++     * missed (the MSR store before this call and the pending store there
++     * are both ordered before the other side's load).
++     */
++    smp_mb();
++    if (!qatomic_read(&env->pending_interrupts) &&
++        !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
++        return;
++    }
++
+     BQL_LOCK_GUARD();
+ 
+     if (ppc_next_unmasked_interrupt(env)) {

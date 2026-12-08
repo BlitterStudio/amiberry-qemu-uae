@@ -1,0 +1,59 @@
+From 27ce5873c56c161e9a10dd39ca8da3a325e65d9a Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Mon, 30 Nov 2026 18:49:38 +0100
+Subject: [PATCH 23/33] TCG jump sites: empty slots never match (QEMU segfault)
+
+A new or reset site slot was zeroed, so pc 0 matched an empty slot and
+the generated code ran a NULL block: a guest jumping to address 0
+crashed QEMU (segfault at 0x14). Empty slots now hold an address no
+guest can jump to. Found by an independent evaluation.
+
+(cherry picked from commit 0567c01667e5b948fa768cfcd4537eb51503abed)
+---
+ accel/tcg/cpu-exec.c   | 10 +++++++++-
+ include/exec/tb-site.h |  5 ++++-
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 8909367794..73c23cde42 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -445,13 +445,21 @@ TBSite *tb_site_new(void)
+     if (tb_sites_used == TB_SITES_MAX) {
+         return NULL;
+     }
+-    return &tb_sites[tb_sites_used++];
++    TBSite *site = &tb_sites[tb_sites_used++];
++    /* an empty slot must never match: a jump to guest address 0 would
++       otherwise "hit" it and run a NULL block */
++    site->pc = TB_SITE_EMPTY;
++    site->tb = NULL;
++    return site;
+ }
+ 
+ void tb_site_reset(void)
+ {
+     if (tb_sites) {
+         memset(tb_sites, 0, tb_sites_used * sizeof(TBSite));
++        for (size_t i = 0; i < tb_sites_used; i++) {
++            tb_sites[i].pc = TB_SITE_EMPTY;
++        }
+     }
+     tb_sites_used = 0;
+ }
+diff --git a/include/exec/tb-site.h b/include/exec/tb-site.h
+index 1db97c944d..86e7d5e29d 100644
+--- a/include/exec/tb-site.h
++++ b/include/exec/tb-site.h
+@@ -24,7 +24,10 @@ typedef struct TBSite {
+     uint32_t gen;
+ } TBSite;
+ 
+-/* a new slot (zeroed), or NULL when none is left until the next tb_flush;
++/* the pc of an empty slot: not an address a guest can jump to */
++#define TB_SITE_EMPTY UINT64_MAX
++
++/* a new slot (empty), or NULL when none is left until the next tb_flush;
+    NULL also when sites are turned off (QEMU_PPC_TB_SITES=0) */
+ TBSite *tb_site_new(void);
+ /* all slots free again (tb_flush) */

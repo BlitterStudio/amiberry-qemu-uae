@@ -1,0 +1,131 @@
+From 90de57cc768c886a03e132c73e817427208a256d Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Sun, 29 Nov 2026 22:26:24 +0100
+Subject: [PATCH 20/33] ppc: no TB-exit request for mtmsr and rfi from
+ translated code
+
+hreg_store_msr asked the CPU to leave the TB (cpu_interrupt_exittb, which
+takes the BQL and makes the CPU loop take it again) when IR or DR changed,
+and do_rfi asked for it on every rfi. mtmsr is translated with
+DISAS_EXIT_UPDATE and every rfi form with DISAS_EXIT, so the CPU loop looks
+up the next TB with the new MSR and checks for interrupts anyway. These
+helpers now use hreg_store_msr_tb_exits(), which skips the request; other
+callers of hreg_store_msr are unchanged. AmigaOS 4 switches IR/DR on every
+system call.
+
+(cherry picked from commit eeabfac51bf1dbe5ed8a6ee69a45e0de551ae7c7)
+---
+ target/ppc/helper_regs.c     | 23 ++++++++++++++++++++++-
+ target/ppc/helper_regs.h     |  1 +
+ target/ppc/tcg-excp_helper.c | 26 ++++++++++++++++++++++----
+ 3 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index 122f51c137..22ad183ddb 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -293,7 +293,28 @@ void cpu_interrupt_exittb(CPUState *cs)
+ }
+ #endif
+ 
++static int do_store_msr(CPUPPCState *env, target_ulong value, int alter_hv,
++                        bool tb_exits);
++
+ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
++{
++    return do_store_msr(env, value, alter_hv, false);
++}
++
++/*
++ * For mtmsr and rfi from translated code: the translator ends the TB after
++ * them (DISAS_EXIT_UPDATE / DISAS_EXIT), so the next TB is looked up with
++ * the new MMU mode anyway, and the exit request for an IR/DR change (which
++ * takes the BQL and makes the CPU loop take it again) is not needed.
++ * AmigaOS 4 switches IR/DR on every system call.
++ */
++int hreg_store_msr_tb_exits(CPUPPCState *env, target_ulong value, int alter_hv)
++{
++    return do_store_msr(env, value, alter_hv, true);
++}
++
++static int do_store_msr(CPUPPCState *env, target_ulong value, int alter_hv,
++                        bool tb_exits)
+ {
+     int excp;
+ #if !defined(CONFIG_USER_ONLY)
+@@ -325,7 +346,7 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv)
+     }
+     /* PPE42 uses IR, DR and EP MSR bits for other purposes */
+     if (likely(!(env->flags & POWERPC_FLAG_PPE42))) {
+-        if ((value ^ env->msr) & (R_MSR_IR_MASK | R_MSR_DR_MASK)) {
++        if (!tb_exits && ((value ^ env->msr) & (R_MSR_IR_MASK | R_MSR_DR_MASK))) {
+             cpu_interrupt_exittb(cs);
+         }
+         if (unlikely((value ^ env->msr) & R_MSR_EP_MASK)) {
+diff --git a/target/ppc/helper_regs.h b/target/ppc/helper_regs.h
+index b928c2c452..8109e1092a 100644
+--- a/target/ppc/helper_regs.h
++++ b/target/ppc/helper_regs.h
+@@ -27,6 +27,7 @@ void hreg_compute_hflags(CPUPPCState *env);
+ void hreg_update_pmu_hflags(CPUPPCState *env);
+ void cpu_interrupt_exittb(CPUState *cs);
+ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv);
++int hreg_store_msr_tb_exits(CPUPPCState *env, target_ulong value, int alter_hv);
+ 
+ #ifdef CONFIG_USER_ONLY
+ static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
+diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
+index b04f07a637..8914a8344b 100644
+--- a/target/ppc/tcg-excp_helper.c
++++ b/target/ppc/tcg-excp_helper.c
+@@ -481,7 +481,7 @@ void helper_pminsn(CPUPPCState *env, uint32_t insn)
+ #endif /* TARGET_PPC64 */
+ void helper_store_msr(CPUPPCState *env, target_ulong val)
+ {
+-    uint32_t excp = hreg_store_msr(env, val, 0);
++    uint32_t excp = hreg_store_msr_tb_exits(env, val, 0);
+ 
+     if (excp != 0) {
+         cpu_interrupt_exittb(env_cpu(env));
+@@ -494,6 +494,22 @@ void helper_ppc_maybe_interrupt(CPUPPCState *env)
+     ppc_maybe_interrupt(env);
+ }
+ 
++/*
++ * sc delivered from translated code (see gen_sc): exactly the state change
++ * of the exception path (powerpc_excp for POWERPC_EXCP_SYSCALL), without
++ * leaving the TB by longjmp and without the BQL the CPU loop takes to
++ * deliver an exception. AmigaOS 4 uses sc as a kernel primitive, over
++ * 100,000 times a second during file I/O.
++ */
++void helper_sc_fast(CPUPPCState *env, uint32_t lev)
++{
++    CPUState *cs = env_cpu(env);
++
++    cs->exception_index = POWERPC_EXCP_SYSCALL;
++    env->error_code = lev;
++    ppc_cpu_do_interrupt(cs);
++}
++
+ static void do_rfi(CPUPPCState *env, target_ulong nip, target_ulong msr)
+ {
+     /* MSR:POW cannot be set by any form of rfi */
+@@ -514,13 +530,15 @@ static void do_rfi(CPUPPCState *env, target_ulong nip, target_ulong msr)
+ #endif
+     /* XXX: beware: this is false if VLE is supported */
+     env->nip = nip & ~((target_ulong)0x00000003);
+-    hreg_store_msr(env, msr, 1);
++    hreg_store_msr_tb_exits(env, msr, 1);
+     trace_ppc_excp_rfi(env->nip, env->msr);
+     /*
+      * No need to raise an exception here, as rfi is always the last
+-     * insn of a TB
++     * insn of a TB. No exit request either: every rfi form is translated
++     * with DISAS_EXIT (exit_tb(NULL, 0)), so the CPU loop checks for
++     * interrupts and looks up the next TB with the new MSR anyway; the
++     * request only cost the BQL twice per rfi.
+      */
+-    cpu_interrupt_exittb(env_cpu(env));
+     /* Reset the reservation */
+     env->reserve_addr = -1;
+ 

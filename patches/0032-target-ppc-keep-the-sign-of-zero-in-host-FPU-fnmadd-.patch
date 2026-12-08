@@ -1,0 +1,40 @@
+From 2a5a33706251fefdbe111b019beef3c8cc7f4e88 Mon Sep 17 00:00:00 2001
+From: Stefan Reinauer <stefan.reinauer@coreboot.org>
+Date: Sat, 5 Dec 2026 18:25:07 -0800
+Subject: [PATCH 32/33] target/ppc: keep the sign of zero in host FPU fnmadd
+ and fnmsub
+
+hf_madd() negated the fused multiply-add result with "r = -r". On
+AArch64, clang folds -fma(x, y, z) into a single fnmadd instruction,
+which computes -(x * y) - z. When x * y + z cancels exactly, that
+gives +0 where PowerPC fnmadd/fnmsub (and softfloat) give -0, so the
+target FPR and FPSCR[FPRF] were wrong. The hftest harness catches it
+on the first case on Apple Silicon:
+
+  fnmadds c210000000000000 3fbfffffffffffff 41dfffffffffffff
+  fast 0000000000000000  soft 8000000000000000
+
+Flipping the sign bit through an integer is not enough: LLVM turns
+that back into a negation and folds it the same way. Pass the result
+through HF_OPAQUE() first, so the fma is complete before it is
+negated.
+---
+ target/ppc/fpu_hardfloat.c.inc | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/target/ppc/fpu_hardfloat.c.inc b/target/ppc/fpu_hardfloat.c.inc
+index 0cea3328e5..1ad0ba40d3 100644
+--- a/target/ppc/fpu_hardfloat.c.inc
++++ b/target/ppc/fpu_hardfloat.c.inc
+@@ -279,6 +279,11 @@ HF_TARGET static inline bool hf_madd(uint64_t a, uint64_t b, uint64_t c,
+     /* r == x*y + z  <=>  r - s == se + pl; both pairs are (RN(v), v - RN(v)) */
+     *ix = !(d == q && de == qe);
+     if (negr) {
++        /*
++         * clang on AArch64 folds -fma() into fnmadd, -(x * y) - z, which
++         * gives +0 instead of -0 when x * y + z cancels exactly
++         */
++        HF_OPAQUE(r);
+         r = -r;
+     }
+     if (single) {

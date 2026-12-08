@@ -1,0 +1,128 @@
+From 56e6966e0b1410cbbe71feb5ccfbb5dc29e1e241 Mon Sep 17 00:00:00 2001
+From: "orgin.org" <orgin.org@gmail.com>
+Date: Mon, 30 Nov 2026 22:46:55 +0100
+Subject: [PATCH 24/33] TCG jump sites: fixes from four independent reviews
+
+- per-page jump-cache clears (page and range TLB flushes, e.g. 440 tlbwe,
+  small BAT changes) now make the sites of that page's class stale, as
+  class flushes do;
+- class generations are 64-bit (no wrap-around);
+- sites only with one CPU (a site keeps the filling CPU's generation);
+- the jump-site translation checks CF_NO_GOTO_PTR in cflags (it tested a
+  bit of the hflags).
+
+(cherry picked from commit 447a08466cb26d6ca31ef247e99331ae6f09674d)
+---
+ accel/tcg/cpu-exec.c     | 4 ++++
+ accel/tcg/cputlb.c       | 6 ++++++
+ accel/tcg/tb-jmp-cache.h | 4 ++--
+ include/exec/tb-site.h   | 4 ++--
+ target/ppc/translate.c   | 4 ++--
+ tcg/tcg-op.c             | 9 +++++----
+ 6 files changed, 21 insertions(+), 10 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 73c23cde42..bd051bd0ec 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -439,6 +439,10 @@ TBSite *tb_site_new(void)
+     if (!tb_sites_on) {
+         return NULL;
+     }
++    /* a site keeps the generation of the CPU that filled it: one CPU only */
++    if (first_cpu && CPU_NEXT(first_cpu)) {
++        return NULL;
++    }
+     if (!tb_sites) {
+         tb_sites = g_new0(TBSite, TB_SITES_MAX);
+     }
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index c77060eb61..26b131467d 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -160,6 +160,12 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         qatomic_set(&jc->array[i0 + i].tb, NULL);
+     }
++    /* The indirect jump sites (exec/tb-site.h) that hold blocks
++       of this page, or of the page before it (a block can run on into
++       this one), go stale by a new generation of those classes */
++    unsigned c = (page_addr >> TARGET_PAGE_BITS) & (TB_JMP_CLASSES - 1);
++    jc->class_gen[c]++;
++    jc->class_gen[(c - 1) & (TB_JMP_CLASSES - 1)]++;
+ }
+ 
+ /**
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 70c6c02b97..a1ec91276f 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -35,9 +35,9 @@ typedef struct CPUJumpCache {
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
+-        uint32_t gen;
++        uint64_t gen;
+     } array[TB_JMP_CACHE_SIZE];
+-    uint32_t class_gen[TB_JMP_CLASSES];
++    uint64_t class_gen[TB_JMP_CLASSES]; /* 64 bits: never wraps */
+ } CPUJumpCache;
+ 
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/include/exec/tb-site.h b/include/exec/tb-site.h
+index 86e7d5e29d..24e9e761e9 100644
+--- a/include/exec/tb-site.h
++++ b/include/exec/tb-site.h
+@@ -20,8 +20,8 @@
+ typedef struct TBSite {
+     uint64_t pc;
+     TranslationBlock *tb;
+-    uint32_t *genp;
+-    uint32_t gen;
++    uint64_t *genp;
++    uint64_t gen;
+ } TBSite;
+ 
+ /* the pc of an empty slot: not an address a guest can jump to */
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index c19a3ac7b9..69ffc437e5 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3684,8 +3684,8 @@ static void gen_lookup_site_and_goto_ptr(DisasContext *ctx)
+ {
+     TBSite *site = NULL;
+ 
+-    if (!ctx->singlestep_flags && !(ctx->base.tb->flags & CF_NO_GOTO_PTR) &&
+-        !(tb_cflags(ctx->base.tb) & (CF_USE_ICOUNT | CF_PCREL))) {
++    if (!ctx->singlestep_flags &&
++        !(tb_cflags(ctx->base.tb) & (CF_NO_GOTO_PTR | CF_USE_ICOUNT | CF_PCREL))) {
+         site = tb_site_new();
+     }
+     if (!site) {
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 950ddc9b3c..279fad1481 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -2646,7 +2646,8 @@ void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
+     TCGv_ptr tbp = tcg_temp_new_ptr();
+     TCGv_ptr gp = tcg_temp_new_ptr();
+     TCGv_i32 a = tcg_temp_new_i32();
+-    TCGv_i32 b = tcg_temp_new_i32();
++    TCGv_i64 ga = tcg_temp_new_i64();
++    TCGv_i64 gb = tcg_temp_new_i64();
+     TCGv_ptr code = tcg_temp_new_ptr();
+ 
+     tcg_gen_ld_i64(have, sp, offsetof(TBSite, pc));
+@@ -2656,9 +2657,9 @@ void tcg_gen_lookup_site_and_goto_ptr(void *site, TCGv_i64 pc)
+     tcg_gen_andi_i32(a, a, CF_INVALID);
+     tcg_gen_brcondi_i32(TCG_COND_NE, a, 0, miss);
+     tcg_gen_ld_ptr(gp, sp, offsetof(TBSite, genp));
+-    tcg_gen_ld_i32(a, gp, 0);
+-    tcg_gen_ld_i32(b, sp, offsetof(TBSite, gen));
+-    tcg_gen_brcond_i32(TCG_COND_NE, a, b, miss);
++    tcg_gen_ld_i64(ga, gp, 0);
++    tcg_gen_ld_i64(gb, sp, offsetof(TBSite, gen));
++    tcg_gen_brcond_i64(TCG_COND_NE, ga, gb, miss);
+     tcg_gen_ld_ptr(code, tbp, offsetof(TranslationBlock, tc.ptr));
+     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(code));
+     gen_set_label(miss);
