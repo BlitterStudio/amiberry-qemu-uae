@@ -280,11 +280,19 @@ int main(int argc, char **argv)
         fail("vCPU did not return from self-pause");
     resume_after(quiet());
 
-    fprintf(stderr, "Testing host rewriting the guest's idle branch\n");
+    fprintf(stderr, "Testing host pause and resume with the guest parked\n");
     atomic_store(&command, IDLE_PPC);
     if (!await(&idle_entered, 1, 500))
         fail("guest did not enter the idle loop");
     n = quiet();
+    set_state(PAUSED);
+    if (quiet() != n)
+        fail("paused guest left the idle loop");
+    set_state(RUNNING);
+    if (quiet() != n)
+        fail("resume took the guest out of its idle loop without an interrupt");
+
+    fprintf(stderr, "Testing host rewriting the guest's idle branch\n");
     /* As with an m68k write to shared code, QEMU does not see this store. */
     __atomic_store_n(&rom[0x300 / 4], guest_word(0x48000004), __ATOMIC_RELEASE);
     flush_jit();
