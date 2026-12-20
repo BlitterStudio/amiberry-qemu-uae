@@ -1,0 +1,58 @@
+From ada537686e9b7a5b61a246bca6ad0de83e4d1eb4 Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sat, 12 Dec 2026 20:52:16 -0800
+Subject: [PATCH] target/ppc: keep the lwarx reservation across
+ interrupts on 6xx
+
+QEMU drops the reservation on every interrupt entry and on rfi. 603/604/G2
+hardware does not; software clears it with a dummy stwcx. at context switch.
+iFUSION runs the Mac OS NanoKernel in user mode and emulates the privileged
+mfsprg that the NanoKernel spinlock executes between lwarx and stwcx.; with
+the reservation dropped by the trap, stwcx. never succeeds and the Mac never boots.
+---
+ target/ppc/excp_helper.c     | 14 ++++++++++++--
+ target/ppc/tcg-excp_helper.c |  6 ++++--
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index e8c8984179..9c1e84a299 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -395,8 +395,18 @@ static void powerpc_set_excp_state(PowerPCCPU *cpu, target_ulong vector,
+      */
+     check_tlb_flush(env, false);
+ 
+-    /* Reset the reservation */
+-    env->reserve_addr = -1;
++    /*
++     * Reset the reservation. 603/604/G2 (POWERPC_EXCP_6xx) hardware keeps it
++     * across an interrupt: the architecture says interrupts are not
++     * guaranteed to clear reservations and system software clears them with
++     * a dummy stwcx. at context switch. Guests that emulate a privileged
++     * instruction between lwarx and stwcx. (iFUSION running the Mac OS
++     * NanoKernel in user mode traps mfsprg inside its spinlock) livelock if
++     * the trap drops the reservation.
++     */
++    if (env->excp_model != POWERPC_EXCP_6xx) {
++        env->reserve_addr = -1;
++    }
+ }
+ 
+ static void powerpc_mcheck_checkstop(CPUPPCState *env)
+diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
+index 43febe166f..3dcf65a134 100644
+--- a/target/ppc/tcg-excp_helper.c
++++ b/target/ppc/tcg-excp_helper.c
+@@ -557,8 +557,10 @@ static void do_rfi(CPUPPCState *env, target_ulong nip, target_ulong msr)
+      * interrupts and looks up the next TB with the new MSR anyway; the
+      * request only cost the BQL twice per rfi.
+      */
+-    /* Reset the reservation */
+-    env->reserve_addr = -1;
++    /* Reset the reservation (kept on 6xx, see powerpc_set_excp_state()) */
++    if (env->excp_model != POWERPC_EXCP_6xx) {
++        env->reserve_addr = -1;
++    }
+ 
+     /* Context synchronizing: check if TCG TLB needs flush */
+     check_tlb_flush(env, false);

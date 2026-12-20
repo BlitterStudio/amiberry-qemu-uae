@@ -29,12 +29,15 @@ static bool (*in_cpu_thread)(void);
 static int (*bql)(int);
 
 #define ROM UINT32_C(0xfff00000)
+#define ROM_ALIAS UINT32_C(0xffe00000)
 #define IO UINT32_C(0x00f60000)
 #define STOP_PPC 0x10  /* CSIII_REG_RESET: clear P5_PPC_RESET */
 #define RESET_PPC 0x90 /* CSIII_REG_RESET: P5_SET_CLEAR | P5_PPC_RESET */
-#define IDLE_PPC 0x11  /* probe command: enable interrupts and enter b . */
-static _Alignas(4096) uint32_t rom[4096 / 4];
-static atomic_uint idle_entered;
+#define IDLE_PPC 0x11  /* enable interrupts and enter b . */
+#define REWRITE_ALIAS 0x12
+#define HOST_PAGE_MAX (64 * 1024)
+static _Alignas(HOST_PAGE_MAX) uint32_t rom[2 * HOST_PAGE_MAX / 4];
+static atomic_uint idle_entered, alias_before, alias_after;
 static atomic_uint boots, beats, command, mmio_waiting, pause_entered;
 static atomic_uint pause_acquired, reboot_resumed, self_stopped;
 static _Thread_local bool racing_pause;
@@ -116,6 +119,10 @@ static bool write_mmio(uint32_t addr, uint32_t value, int size)
         atomic_fetch_add(&beats, 1);
     } else if (addr == IO + 16 && size == 4) {
         atomic_store(&idle_entered, 1);
+    } else if (addr == IO + 20 && size == 4) {
+        atomic_store(&alias_before, value);
+    } else if (addr == IO + 24 && size == 4) {
+        atomic_store(&alias_after, value);
     } else if (addr == IO && size == 1) {
         if (!in_cpu_thread())
             fail("guest reset-register write did not run on the vCPU thread");
@@ -167,21 +174,39 @@ static void load_guest(void)
         0x88a3000c, /* lbz   r5,12(r3)     -- host's one-shot command */
         0x2c050000, /* cmpwi r5,0 */
         0x4182fff0, /* beq   loop */
+        0x2c050012, /* cmpwi r5,0x12 */
+        0x4182021c, /* beq   0x340         -- rewrite code via ROM alias */
         0x2c050011, /* cmpwi r5,0x11 */
         0x4182000c, /* beq   idle_cmd */
         0x98a30000, /* stb   r5,0(r3)      -- write CSIII_REG_RESET */
-        0x4bffffe0, /* b     loop */
+        0x4bffffd8, /* b     loop */
         0x7d8000a6, /* idle_cmd: mfmsr r12 */
         0x618c8000, /* ori   r12,r12,0x8000 -- enable external interrupts */
         0x7d800124, /* mtmsr r12 */
         0x4c00012c, /* isync */
         0x90830010, /* stw   r4,16(r3)      -- entering idle loop */
-        0x480001bc, /* b     0x300 */
+        0x480001b4, /* b     0x300 */
+    };
+    static const uint32_t rewrite[] = {
+        0x48000041, /* bl    0x380          -- translate and execute the callee */
+        0x90c30014, /* stw   r6,20(r3)      -- report the old result */
+        0x3ce0ffe0, /* lis   r7,0xffe0      -- ROM alias */
+        0x3d0038c0, /* lis   r8,0x38c0 */
+        0x61080002, /* ori   r8,r8,2        -- li r6,2 */
+        0x91070380, /* stw   r8,0x380(r7)   -- change callee through the alias */
+        0x4c00012c, /* isync */
+        0x48000025, /* bl    0x380          -- must execute the new code */
+        0x90c30018, /* stw   r6,24(r3)      -- report the new result */
+        0x4bfffda8, /* b     loop */
     };
     for (size_t i = 0; i < sizeof(code) / sizeof(*code); ++i)
         rom[0x100 / 4 + i] = guest_word(code[i]);
+    for (size_t i = 0; i < sizeof(rewrite) / sizeof(*rewrite); ++i)
+        rom[0x340 / 4 + i] = guest_word(rewrite[i]);
     rom[0x300 / 4] = guest_word(0x48000000); /* b . */
     rom[0x304 / 4] = guest_word(0x4bfffe08); /* b loop */
+    rom[0x380 / 4] = guest_word(0x38c00001); /* li r6,1 */
+    rom[0x384 / 4] = guest_word(0x4e800020); /* blr */
 }
 
 static unsigned quiet(void)
@@ -243,24 +268,26 @@ int main(int argc, char **argv)
     if (major != 3 || minor < 8)
         fail("incompatible PPC plugin ABI");
     init();
-    if (!cpu_init("604e", 0))
-        fail("initializing 604e");
+    if (!cpu_init("604e;cacheop_nofault", 0))
+        fail("initializing 604e with a model option");
     load_guest();
     PPCMemoryRegion regions[] = {
         { ROM, sizeof(rom), rom, "probe ROM", 0 },
+        { ROM_ALIAS, HOST_PAGE_MAX, rom, "probe ROM alias", 0 },
         { IO, 4096, NULL, "probe MMIO", 0 },
     };
-    map(regions, 2);
+    map(regions, sizeof(regions) / sizeof(*regions));
     host_reset();
     start();
-    /* The main loop starts asynchronously. Resume is a no-op until the
-     * runstate changes; retry startup only, until guest code reports back. */
-    for (unsigned i = 0; i < 10 && !atomic_load(&beats); ++i) {
-        set_state(RUNNING);
-        (void)await(&beats, 1, 20);
-    }
-    if (atomic_load(&boots) != 1 || !atomic_load(&beats))
-        fail("guest did not boot and produce a heartbeat");
+    set_state(RUNNING);
+    if (!await(&beats, 1, 500) || atomic_load(&boots) != 1)
+        fail("guest did not boot and produce a heartbeat after first resume");
+
+    fprintf(stderr, "Testing guest code rewritten through a RAM alias\n");
+    atomic_store(&command, REWRITE_ALIAS);
+    if (!await(&alias_after, 1, 500) ||
+        atomic_load(&alias_before) != 1 || atomic_load(&alias_after) != 2)
+        fail("guest code rewritten through its alias did not take effect");
 
     fprintf(stderr, "Testing pause, resume, and paused reset\n");
     set_state(PAUSED);
@@ -316,7 +343,7 @@ int main(int argc, char **argv)
     set_state(PAUSED);
     quiet();
 
-    fprintf(stderr, "PASS: pause, resume, reset, and idle-branch rewrite\n");
+    fprintf(stderr, "PASS: startup, RAM alias rewrite, pause, reset, and idle-branch rewrite\n");
     /* The plugin owns live threads until process exit; never dlclose it. */
     _Exit(0);
 }

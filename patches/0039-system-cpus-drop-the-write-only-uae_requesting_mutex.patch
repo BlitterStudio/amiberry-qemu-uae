@@ -1,0 +1,49 @@
+From 98e94c96200a911428c0e77424db7ad85a7108e2 Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sun, 13 Dec 2026 18:00:00 +0200
+Subject: [PATCH] system/cpus: drop the write-only uae_requesting_mutex
+
+The QEMU-UAE mutex wrappers set and clear uae_requesting_mutex but nothing
+reads it. Clang 23 rejects it (-Wunused-but-set-global, fatal with
+--enable-werror). Remove the variable and its three stores; the lock,
+trylock and cancel paths are otherwise unchanged.
+---
+ system/cpus.c | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/system/cpus.c b/system/cpus.c
+index 97ea5c294c..94eca0820f 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -544,7 +544,6 @@ void qemu_cond_wait_bql(QemuCond *cond)
+  */
+ 
+ static QemuCond qemu_uae_proceeded_cond;
+-static bool uae_requesting_mutex;
+ static bool uae_trylock_status;
+ static bool qemu_uae_cond_initialized;
+ 
+@@ -572,7 +571,6 @@ int qemu_uae_mutex_trylock(void)
+     CPUState *first_cpu_local = first_cpu;
+ 
+     qemu_uae_ensure_cond_init();
+-    uae_requesting_mutex = true;
+     int result = qemu_mutex_trylock(&bql);
+     if (result) {
+         /* Lock was not acquired */
+@@ -584,7 +582,6 @@ int qemu_uae_mutex_trylock(void)
+         /* Lock acquired */
+         set_bql_locked(true);
+         uae_trylock_status = false;
+-        uae_requesting_mutex = false;
+         qemu_cond_broadcast(&qemu_uae_proceeded_cond);
+     }
+     return result;
+@@ -592,7 +589,6 @@ int qemu_uae_mutex_trylock(void)
+ 
+ void qemu_uae_mutex_trylock_cancel(void)
+ {
+-    uae_requesting_mutex = false;
+     uae_trylock_status = false;
+ }
+ #endif /* QEMU_UAE */

@@ -1,31 +1,29 @@
-From ea596423ff560176e235b67c007a636c957e73a7 Mon Sep 17 00:00:00 2001
-From: "orgin.org" <orgin.org@gmail.com>
-Date: Sun, 29 Nov 2026 17:16:39 +0100
-Subject: [PATCH 16/33] ppc: flush only the TLB congruence class on tlbie
+From a1ce6e52b75bd1b27e2dc51b52c3c893b14706c7 Mon Sep 17 00:00:00 2001
+From: orgin <orgin@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:34:44 -0800
+Subject: [PATCH] ppc: flush only the TLB congruence class on tlbie
  (32-bit hash MMU)
 
 QEMU turned every tlbie on POWERPC_MMU_32B into a full TLB and jump
 cache flush; AmigaOS 4 issues about 20k of them a second. tlbie now
 records the class (page number & 63, as on the 64-set G3/G4 TLB) and
 check_tlb_flush clears only those classes: every 64th fast-TLB entry per
-MMU index plus matching victim entries, and per-class generation
-counters invalidate the jump cache. SMP, local flush requests, large
-pages and small tables still take a full flush. QEMU_PPC_TLB_CLASSES=0
-turns it off.
-
-(cherry picked from commit 1f71e4d8441e69514a7a7a41afe68bddb1c29a0b)
+in-use MMU index plus matching victim entries, with properly sized soft
+TLB tables and per-class generation counters to invalidate the jump
+cache. SMP, local flush requests, large pages and small tables still
+take a full flush. QEMU_PPC_TLB_CLASSES=0 turns it off.
 ---
- accel/tcg/cpu-exec.c     |  5 +++
- accel/tcg/cputlb.c       | 82 ++++++++++++++++++++++++++++++++++++++++
- accel/tcg/tb-jmp-cache.h | 10 +++++
- include/exec/cputlb.h    |  2 +
- target/ppc/cpu.h         |  2 +
- target/ppc/helper_regs.c | 25 ++++++++++++
- target/ppc/mmu_helper.c  |  7 +++-
- 7 files changed, 132 insertions(+), 1 deletion(-)
+ accel/tcg/cpu-exec.c     |   5 ++
+ accel/tcg/cputlb.c       | 177 +++++++++++++++++++++++++++++++++++++++
+ accel/tcg/tb-jmp-cache.h |  10 +++
+ include/exec/cputlb.h    |   2 +
+ target/ppc/cpu.h         |   2 +
+ target/ppc/helper_regs.c |  25 ++++++
+ target/ppc/mmu_helper.c  |   7 +-
+ 7 files changed, 227 insertions(+), 1 deletion(-)
 
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
-index 9185a066aa..9099b5ccf2 100644
+index 47cee8b9fa..cbf97df6e6 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
 @@ -253,6 +253,8 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
@@ -45,7 +43,7 @@ index 9185a066aa..9099b5ccf2 100644
      qatomic_set(&jc->array[hash].tb, tb);
  
  hit:
-@@ -1000,6 +1003,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+@@ -1005,6 +1008,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  h = tb_jmp_cache_hash_func(s.pc);
                  jc = cpu->tb_jmp_cache;
                  jc->array[h].pc = s.pc;
@@ -55,11 +53,11 @@ index 9185a066aa..9099b5ccf2 100644
              }
  
 diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
-index dc83f3bad8..733a1de190 100644
+index d79eae58df..ee6e5d024f 100644
 --- a/accel/tcg/cputlb.c
 +++ b/accel/tcg/cputlb.c
-@@ -554,6 +554,88 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
-     tb_jmp_cache_clear_page(cpu, addr);
+@@ -528,6 +528,183 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+     }
  }
  
 +/*
@@ -72,17 +70,81 @@ index dc83f3bad8..733a1de190 100644
 + * The calling CPU only.
 + */
 +#define TLB_CLASS_BITS 6
++
++/* QEMU_PPC_TLB_MIN_BITS: smallest table while class flushes are used
++   (default 10: 1024 entries, a 4 MB span; 16 entries per class) */
++static size_t tlb_class_min_entries(void)
++{
++    static size_t min;
++    if (!min) {
++        const char *e = getenv("QEMU_PPC_TLB_MIN_BITS");
++        int bits = e ? atoi(e) : 10;
++        bits = MAX(MIN(bits, CPU_TLB_DYN_MAX_BITS), CPU_TLB_DYN_MIN_BITS);
++        min = (size_t)1 << bits;
++    }
++    return min;
++}
++
++/* QEMU_PPC_TLB_MAX_BITS: largest table while class flushes are used
++   (default 12: 4096 entries, 64 per class to clear) */
++static size_t tlb_class_max_entries(void)
++{
++    static size_t max;
++    if (!max) {
++        const char *e = getenv("QEMU_PPC_TLB_MAX_BITS");
++        int bits = e ? atoi(e) : 12;
++        bits = MAX(MIN(bits, CPU_TLB_DYN_MAX_BITS), CPU_TLB_DYN_MIN_BITS);
++        max = MAX((size_t)1 << bits, tlb_class_min_entries());
++    }
++    return max;
++}
++
++/* a new table for @mmu_idx between the class minimum and maximum, larger
++   when it was used above 70% (empty: a full flush of that index) */
++static void tlb_class_grow_locked(CPUState *cpu, int mmu_idx, int64_t now)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
++    size_t old_size = tlb_n_entries(fast);
++    size_t new_size = MIN(MAX(old_size, tlb_class_min_entries()), tlb_class_max_entries());
++
++    if (desc->window_max_entries * 100 / new_size > 70) {
++        new_size = MIN(new_size << 1, tlb_class_max_entries());
++    }
++    if (new_size != old_size) {
++        CPUTLBEntry *t = g_try_new(CPUTLBEntry, new_size);
++        CPUTLBEntryFull *full = g_try_new(CPUTLBEntryFull, new_size);
++        if (t && full) {
++            g_free(fast->table);
++            g_free(desc->fulltlb);
++            fast->table = t;
++            desc->fulltlb = full;
++            fast->mask = (new_size - 1) << CPU_TLB_ENTRY_BITS;
++        } else {
++            g_free(t);
++            g_free(full);
++        }
++    }
++    tlb_window_reset(desc, now, 0);
++    tlb_mmu_flush_locked(desc, fast);
++}
++
 +void tlb_flush_page_classes(CPUState *cpu, uint64_t classes)
 +{
 +    int64_t now = get_clock_realtime();
 +    const unsigned nclass = 1u << TLB_CLASS_BITS;
 +
-+    assert_cpu_is_self(cpu);
++    assert_cpu_is_self_or_stopped(cpu);
 +    if (!classes) {
 +        return;
 +    }
 +    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    /* only the MMU indexes that hold entries (PPC has 22; a few are used) */
++    MMUIdxMap in_use = cpu->neg.tlb.c.dirty;
 +    for (int midx = 0; midx < NB_MMU_MODES; midx++) {
++        if (!(in_use & (1 << midx))) {
++            continue;
++        }
 +        CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
 +        CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
 +        size_t n = tlb_n_entries(f);
@@ -91,6 +153,36 @@ index dc83f3bad8..733a1de190 100644
 +            /* large pages span classes; a small table mixes them */
 +            tlb_flush_one_mmuidx_locked(cpu, midx, now);
 +            continue;
++        }
++        /*
++         * QEMU sizes the table only on full flushes, which are now rare: the
++         * table would keep whatever size it last had. A small direct-mapped
++         * table makes two buffers whose distance is a multiple of its span
++         * evict each other on every access (a copy then runs through the
++         * victim TLB, many times slower). So the table is kept at least
++         * tlb_class_min_entries() large, and grows by QEMU's own rule (use
++         * rate above 70% in the window) through a full flush of this index.
++         */
++        if (unlikely(d->n_used_entries > n)) {
++            /* the count went below zero (QEMU's page flushes also take
++               victim entries off it): count again */
++            size_t used = 0;
++            for (size_t i = 0; i < n; i++) {
++                used += !tlb_entry_is_empty(&f->table[i]);
++            }
++            d->n_used_entries = used;
++            d->window_max_entries = MIN(d->window_max_entries, n);
++        }
++        if (d->n_used_entries > d->window_max_entries) {
++            d->window_max_entries = d->n_used_entries;
++        }
++        if (n < tlb_class_min_entries() || n > tlb_class_max_entries() ||
++            (d->window_max_entries * 100 / n > 70 && n < tlb_class_max_entries())) {
++            tlb_class_grow_locked(cpu, midx, now);
++            continue;
++        }
++        if (now > d->window_begin_ns + 100 * 1000 * 1000) {
++            tlb_window_reset(d, now, d->n_used_entries);
 +        }
 +        /* the table index is the low bits of the page number */
 +        for (unsigned c = 0; c < nclass; c++) {
@@ -116,8 +208,9 @@ index dc83f3bad8..733a1de190 100644
 +                }
 +            }
 +            if (hit) {
++                /* victim entries are not in n_used_entries (moving an entry
++                   there already took it off) */
 +                memset(e, -1, sizeof(*e));
-+                tlb_n_used_entries_dec(cpu, midx);
 +            }
 +        }
 +    }
@@ -188,10 +281,10 @@ index f7f7020382..fb0b726d42 100644
  /**
   * tlb_flush_all_cpus_synced:
 diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
-index cbd5964b1a..f56a2ec283 100644
+index 0f44096bad..7048e8fab7 100644
 --- a/target/ppc/cpu.h
 +++ b/target/ppc/cpu.h
-@@ -1340,8 +1340,10 @@ struct CPUArchState {
+@@ -1342,8 +1342,10 @@ struct CPUArchState {
      bool kvm_sw_tlb; /* non-zero if KVM SW TLB API is active */
  #endif /* CONFIG_KVM */
      uint32_t tlb_need_flush; /* Delayed flush needed */
@@ -239,7 +332,7 @@ index acf74c543a..122f51c137 100644
      if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
          env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
 diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
-index ac60705402..d0eb9a0408 100644
+index 5a3e3a7bea..61266ab3f8 100644
 --- a/target/ppc/mmu_helper.c
 +++ b/target/ppc/mmu_helper.c
 @@ -312,8 +312,13 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)

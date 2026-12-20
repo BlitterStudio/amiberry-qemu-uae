@@ -1,0 +1,42 @@
+From 890854ec63146afbda072f7a8677acfbe955cd06 Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sun, 13 Dec 2026 18:00:00 +0200
+Subject: [PATCH] util/rcu: keep atfork_depth POSIX-only
+
+Clang 23 (-Wunused-but-set-global, fatal with --enable-werror) rejects
+atfork_depth on Windows: only the CONFIG_POSIX pthread_atfork() handlers
+test it, so the non-POSIX build only updates it. Declare and update it only
+under CONFIG_POSIX; rcu_enable_atfork()/rcu_disable_atfork() remain as
+empty functions elsewhere. No behaviour change on any host.
+---
+ util/rcu.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/util/rcu.c b/util/rcu.c
+index acac9446ea..2915775f9c 100644
+--- a/util/rcu.c
++++ b/util/rcu.c
+@@ -441,16 +441,23 @@ static void rcu_init_complete(void)
+     rcu_register_thread();
+ }
+ 
++#ifdef CONFIG_POSIX
++/* Only the pthread_atfork() handlers below test this count. */
+ static int atfork_depth = 1;
++#endif
+ 
+ void rcu_enable_atfork(void)
+ {
++#ifdef CONFIG_POSIX
+     atfork_depth++;
++#endif
+ }
+ 
+ void rcu_disable_atfork(void)
+ {
++#ifdef CONFIG_POSIX
+     atfork_depth--;
++#endif
+ }
+ 
+ #ifdef CONFIG_POSIX

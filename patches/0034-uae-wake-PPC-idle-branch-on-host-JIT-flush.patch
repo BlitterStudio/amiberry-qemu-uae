@@ -46,12 +46,12 @@ diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
  #include "spr_common.h"
  #include "power8-pmu.h"
 +#ifdef QEMU_UAE
-+#include "uae/qemu-uae.h"
++extern int uae_flush_requested;
 +#endif
  #ifndef CONFIG_USER_ONLY
  #include "hw/core/boards.h"
  #include "hw/intc/intc.h"
-@@ -7226,8 +7229,25 @@
+@@ -7226,8 +7229,21 @@
  #ifndef CONFIG_USER_ONLY
  static bool ppc_cpu_has_work(CPUState *cs)
  {
@@ -65,19 +65,15 @@ diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
  }
 +
 +#if defined(QEMU_UAE) && defined(CONFIG_TCG)
-+static bool ppc_uae_cpu_exec_halt(CPUState *cs)
++static void ppc_uae_leaving_halt(CPUState *cs)
 +{
-+    if (!ppc_cpu_has_work(cs)) {
-+        return false;
-+    }
 +    qatomic_set(&cpu_env(cs)->uae_idle_branch, false);
-+    return true;
 +}
 +#endif
  #endif /* !CONFIG_USER_ONLY */
  
  static void ppc_cpu_reset_hold(Object *obj, ResetType type)
-@@ -7294,6 +7314,9 @@
+@@ -7294,6 +7310,9 @@
  
      /* clean any pending stop state */
      env->resume_as_sreset = 0;
@@ -87,14 +83,12 @@ diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
  #endif
      hreg_compute_hflags(env);
      env->reserve_addr = (target_ulong)-1ULL;
-@@ -7498,7 +7521,11 @@
+@@ -7500,6 +7516,9 @@
    .tlb_fill = ppc_cpu_tlb_fill,
    .pointer_wrap = ppc_pointer_wrap,
    .cpu_exec_interrupt = ppc_cpu_exec_interrupt,
 +#ifdef QEMU_UAE
-+  .cpu_exec_halt = ppc_uae_cpu_exec_halt,
-+#else
-   .cpu_exec_halt = ppc_cpu_has_work,
++  .leaving_halt = ppc_uae_leaving_halt,
 +#endif
    .cpu_exec_reset = cpu_reset,
    .do_interrupt = ppc_cpu_do_interrupt,
@@ -125,7 +119,7 @@ diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
 + * work again. With interrupts disabled it still spins as before.
 + * The UAE host can also rewrite the branch outside PPC memory accesses.
   */
- void helper_idle_branch(CPUPPCState *env)
+ void HELPER(idle_branch)(CPUPPCState *env)
  {
      CPUState *cs = env_cpu(env);
  

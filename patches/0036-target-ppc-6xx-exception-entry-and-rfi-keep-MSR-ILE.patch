@@ -1,0 +1,72 @@
+From 1b2a882f7cf3a03062ab05cb80cbc20d77152e39 Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Thu, 17 Dec 2026 06:50:18 +0200
+Subject: [PATCH] target/ppc: 6xx exception entry and rfi keep MSR[ILE]
+
+On 603/604 an exception leaves MSR[ILE] and MSR[IP] unchanged and copies
+ILE into LE (604e user's manual, Table 4-5; hard reset sets the MSR
+separately), and rfi does not restore MSR[ILE] from SRR1 (Programming
+Environments Manual, rfi). QEMU started the handler MSR from ME alone,
+which cleared ILE and IP, and let rfi copy SRR1 bit 15 into ILE. On the
+603 that bit is the S/L flag of a software TLB miss
+(env->error_code = 1 << 16), and the miss handlers return with rfi, so a
+data store TLB miss turned ILE on and the next exception was taken
+little-endian.
+
+Keep ILE and IP on exception entry and keep the current ILE in rfi, for
+POWERPC_EXCP_6xx only. ME is kept as before.
+
+Seen in WinUAE with the BlizzardPPC (603e) flash kernel: its first data
+store TLB miss set ILE, the next TLB miss handler ran little-endian and
+took a Program exception at 0xfff01204, and AmigaOS 3.1 did not reach
+Workbench. With this change it does.
+---
+ target/ppc/excp_helper.c     | 10 ++++++++--
+ target/ppc/tcg-excp_helper.c | 13 ++++++++++++-
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 9c1e84a299..4db408b9f6 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -558,8 +558,14 @@ static void powerpc_excp_6xx(PowerPCCPU *cpu, int excp)
+     /* new srr1 value excluding must-be-zero bits */
+     msr = env->msr & ~0x783f0000ULL;
+ 
+-    /* new interrupt handler msr preserves ME unless explicitly overridden */
+-    new_msr = env->msr & ((target_ulong)1 << MSR_ME);
++    /*
++     * new interrupt handler msr preserves ME unless explicitly overridden;
++     * on 603/604 an exception also leaves ILE and IP unchanged (604e user's
++     * manual Table 4-5); hard reset sets the MSR elsewhere
++     */
++    new_msr = env->msr & (((target_ulong)1 << MSR_ME) |
++                          ((target_ulong)1 << MSR_ILE) |
++                          ((target_ulong)1 << MSR_EP));
+ 
+     /* HV emu assistance interrupt only exists on server arch 2.05 or later */
+     if (excp == POWERPC_EXCP_HV_EMU) {
+diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
+index 3dcf65a134..8040cf04c7 100644
+--- a/target/ppc/tcg-excp_helper.c
++++ b/target/ppc/tcg-excp_helper.c
+@@ -568,7 +568,18 @@ static void do_rfi(CPUPPCState *env, target_ulong nip, target_ulong msr)
+ 
+ void HELPER(RFI)(CPUPPCState *env)
+ {
+-    do_rfi(env, env->spr[SPR_SRR0], env->spr[SPR_SRR1] & 0xfffffffful);
++    target_ulong msr = env->spr[SPR_SRR1] & 0xfffffffful;
++
++    /*
++     * 6xx: rfi does not restore MSR[ILE] from SRR1 (Programming Environments
++     * Manual, rfi). On the 603, SRR1 bit 15 is the S/L flag of a software
++     * TLB miss, and the miss handlers return with rfi.
++     */
++    if (env->excp_model == POWERPC_EXCP_6xx) {
++        msr = (msr & ~((target_ulong)1 << MSR_ILE)) |
++              (env->msr & ((target_ulong)1 << MSR_ILE));
++    }
++    do_rfi(env, env->spr[SPR_SRR0], msr);
+ }
+ 
+ #ifdef TARGET_PPC64

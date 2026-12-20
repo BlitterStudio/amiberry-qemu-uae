@@ -1,7 +1,7 @@
-From 90de57cc768c886a03e132c73e817427208a256d Mon Sep 17 00:00:00 2001
+From 2df1eeeed58d8049ae971d38f95cb3fbbb7c3475 Mon Sep 17 00:00:00 2001
 From: "orgin.org" <orgin.org@gmail.com>
 Date: Sun, 29 Nov 2026 22:26:24 +0100
-Subject: [PATCH 20/33] ppc: no TB-exit request for mtmsr and rfi from
+Subject: [PATCH] ppc: no TB-exit request for mtmsr and rfi from
  translated code
 
 hreg_store_msr asked the CPU to leave the TB (cpu_interrupt_exittb, which
@@ -75,19 +75,19 @@ index b928c2c452..8109e1092a 100644
  #ifdef CONFIG_USER_ONLY
  static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
 diff --git a/target/ppc/tcg-excp_helper.c b/target/ppc/tcg-excp_helper.c
-index b04f07a637..8914a8344b 100644
+index 6ff24e8b71..45e05ba910 100644
 --- a/target/ppc/tcg-excp_helper.c
 +++ b/target/ppc/tcg-excp_helper.c
-@@ -481,7 +481,7 @@ void helper_pminsn(CPUPPCState *env, uint32_t insn)
+@@ -481,7 +481,7 @@ void HELPER(PMINSN)(CPUPPCState *env, uint32_t insn)
  #endif /* TARGET_PPC64 */
- void helper_store_msr(CPUPPCState *env, target_ulong val)
+ void HELPER(store_msr)(CPUPPCState *env, target_ulong val)
  {
 -    uint32_t excp = hreg_store_msr(env, val, 0);
 +    uint32_t excp = hreg_store_msr_tb_exits(env, val, 0);
  
      if (excp != 0) {
          cpu_interrupt_exittb(env_cpu(env));
-@@ -494,6 +494,22 @@ void helper_ppc_maybe_interrupt(CPUPPCState *env)
+@@ -494,6 +494,22 @@ void HELPER(ppc_maybe_interrupt)(CPUPPCState *env)
      ppc_maybe_interrupt(env);
  }
  
@@ -98,7 +98,7 @@ index b04f07a637..8914a8344b 100644
 + * deliver an exception. AmigaOS 4 uses sc as a kernel primitive, over
 + * 100,000 times a second during file I/O.
 + */
-+void helper_sc_fast(CPUPPCState *env, uint32_t lev)
++void HELPER(sc_fast)(CPUPPCState *env, uint32_t lev)
 +{
 +    CPUState *cs = env_cpu(env);
 +

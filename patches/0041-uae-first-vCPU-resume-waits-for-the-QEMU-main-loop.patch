@@ -1,0 +1,40 @@
+From a728fb94fcb843c02ac68f2b78643b27f2b080ac Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sun, 13 Dec 2026 18:00:00 +0200
+Subject: [PATCH] uae: first vCPU resume waits for the QEMU main loop
+
+qemu_uae_start() only creates the QEMU main thread; that thread takes the BQL
+and then sets RUN_STATE_RUNNING. resume_all_vcpus() returns without resuming
+anything while the run state is not RUNNING, and the main thread does not
+resume the vCPU when it sets RUNNING. On its first PPC start WinUAE calls
+qemu_uae_start(), ppc_cpu_map_memory(), ppc_cpu_reset() and
+ppc_cpu_set_state(RUNNING) (uae_ppc_cpu_reboot() in its ppc/ppc.cpp); when
+the RUNNING request runs before the main thread has set RUN_STATE_RUNNING,
+the plugin records RUNNING and logs "Resumed!", but the vCPU, just reset,
+does not run, and nothing retries the resume. Reproduced with a DLL probe
+that delays the main thread by 300 ms before it takes the BQL; not
+identified in the WinUAE runs reviewed.
+
+ppc_cpu_set_state(RUNNING) now first waits (BQL released while waiting)
+with the existing qemu_uae_wait_until_started() helper. It must therefore
+not be called before qemu_uae_start(); WinUAE calls qemu_uae_start() first.
+---
+
+diff --git a/uae/qemu-uae-cpu.c b/uae/qemu-uae-cpu.c
+--- a/uae/qemu-uae-cpu.c
++++ b/uae/qemu-uae-cpu.c
+@@ -1066,6 +1066,14 @@
+         uae_log("QEMU: Paused!\n");
+         qemu_uae_log_cpu_state();
+     } else if (set_state == PPC_CPU_STATE_RUNNING) {
++        /*
++         * qemu_uae_start() launches the main thread, which sets
++         * RUN_STATE_RUNNING under the BQL without resuming the vCPU.
++         * In WinUAE's start, map, reset, set_state sequence, an early
++         * resume_all_vcpus() could return without starting the PPC.
++         * The main thread does not retry it. Wait here before resuming.
++         */
++        qemu_uae_wait_until_started();
+         resume_all_vcpus();
+         state.cpu_state = PPC_CPU_STATE_RUNNING;
+         uae_log("QEMU: Resumed!\n");

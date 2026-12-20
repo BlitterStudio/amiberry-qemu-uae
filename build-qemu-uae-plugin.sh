@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-qemu_version="11.1.4"
+qemu_version="11.2.0"
 qemu_archive="qemu-${qemu_version}.tar.xz"
 qemu_url_default="https://download.qemu.org/${qemu_archive}"
-qemu_sha256="2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458"
+qemu_sha256="baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 patch_dir="${QEMU_UAE_PATCH_DIR:-${script_dir}/patches}"
@@ -276,6 +276,8 @@ extract_qemu() {
     case "${host_system}" in
         MINGW*|MSYS*|CYGWIN*)
             tar_args=(
+                --exclude="qemu-${qemu_version}/.claude"
+                --exclude="qemu-${qemu_version}/.gemini"
                 --exclude="qemu-${qemu_version}/roms"
                 --exclude="qemu-${qemu_version}/roms/*"
                 --exclude="qemu-${qemu_version}/tests/lcitool"
