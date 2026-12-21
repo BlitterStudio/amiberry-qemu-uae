@@ -6,7 +6,7 @@ The plugin is intentionally kept outside the Amiberry source tree. Amiberry owns
 
 ## Version
 
-- QEMU: 11.1.4
+- QEMU: 11.2.0
 - QEMU-UAE plugin API required by Amiberry: 3.8
 - QEMU-UAE integration patch lineage: https://github.com/reinauer/uae-ppc-plugin
 
@@ -39,13 +39,13 @@ Tagged releases publish reusable plugin asset archives for Amiberry packaging:
 | `qemu-uae-windows-arm64.zip` | `qemu-uae.dll`; CI statically links GLib/zlib/MSYS2 plugin dependencies |
 | `SHA256SUMS` | Checksums for the release assets |
 
-Use `v11.1.4-amiberry.1` for the first plugin release based on QEMU 11.1.4. Amiberry releases can reuse that tag until the plugin changes.
+The first release based on QEMU 11.2.0 is `v11.2.0-amiberry.1`.
 
 These plugin artifacts are not signed here. Amiberry bundles the selected artifact into the final platform package, and the Amiberry release workflow handles macOS and Windows package signing after bundling.
 
 ## Build On Linux
 
-Install build dependencies:
+QEMU 11.2.0 requires Python 3.12 or newer on `PATH`. The following installs the build dependencies on Ubuntu 24.04 or newer:
 
 ```bash
 sudo apt update
@@ -79,10 +79,10 @@ Pass `--output /path/to/qemu-uae.so` to copy the finished artifact elsewhere.
 
 ## Build On macOS
 
-Install build dependencies:
+Install build dependencies, including Python 3.12 or newer:
 
 ```bash
-brew install ninja pkg-config glib
+brew install ninja pkg-config glib python
 ```
 
 Build the plugin:
@@ -151,9 +151,11 @@ a guest regression.
 
 `QEMU_PPC_TB_STATS=1` reports branch-cache counters at process exit.
 
+On PPC CPUs with a 32-bit hash MMU, the plugin skips a dummy memory access in `dcbf`, `dcbst` and `icbi` so MorphOS can initialize its CyberStorm PPC SCSI driver. Set `QEMU_PPC_CACHEOP_NOFAULT=0` or append `;no_cacheop_nofault` to the PPC model to restore the QEMU behavior for comparison.
+
 ## Patch Deck
 
-The ordered patch files in `patches/` are applied to the clean QEMU 11.1.4 release tarball. The build script checks its pinned SHA-256; `patches/README.md` explains each patch and identifies the Windows-only build patches. Keep patch filenames ordered and deterministic. The deck is maintained downstream, so do not replace it wholesale with another branch's patch directory: rebase patches selectively and retain the platform-specific and PPC JIT fixes.
+The ordered patch files in `patches/` are applied to the clean QEMU 11.2.0 release tarball. The build script checks its pinned SHA-256; `patches/README.md` explains each patch and identifies the Windows-only build patches. Keep patch filenames ordered and deterministic. The deck is maintained downstream, so do not replace it wholesale with another branch's patch directory: rebase patches selectively and retain the platform-specific and PPC JIT fixes.
 
 After changing the patch deck, run:
 

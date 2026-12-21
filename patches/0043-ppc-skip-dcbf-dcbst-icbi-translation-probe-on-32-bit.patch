@@ -1,0 +1,218 @@
+From a1b4b738dc367c95797c567753004dd92213a611 Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sun, 20 Dec 2026 08:54:18 -0800
+Subject: [PATCH] ppc: skip dcbf/dcbst/icbi translation probe on 32-bit
+ hash MMU
+
+By default QEMU implements dcbf, dcbst and icbi as a data load whose
+value is discarded (helper_ICBI() invalidates no translation either).
+During MorphOS SCSI driver initialization on the CyberStorm PPC (604e),
+the kernel sets bit 0x40000000 in a page's PTE word 0 with lwarx/stwcx.,
+runs a dcbf/icbi loop over the page, and only then rewrites the PTE and
+issues tlbie. Without a hardware TLB hit, QEMU's hash walk misses the
+modified PTE and raises a repeated DSI (DSISR 0x40000000), hanging boot.
+
+Skip the dummy-load probe in trans_DCBF(), trans_DCBST(), and
+trans_ICBI() on POWERPC_MMU_32B (604/604e, 740/750, 74xx, e600; not
+603) when cacheop_nofault is enabled (default on so MorphOS boots out
+of the box). Disable with model option no_cacheop_nofault /
+cacheop_nofault=0 (e.g. '604e;no_cacheop_nofault') or environment
+variable QEMU_PPC_CACHEOP_NOFAULT=0; dcbi and dcbz are unchanged.
+
+Co-authored-by: Stefan Reinauer <stefan.reinauer@coreboot.org>
+---
+
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef QEMU_UAE
++#include "uae/qemu-uae-ppc-opts.h"
++#endif
+ #include "cpu.h"
+ #include "internal.h"
+ #include "exec/target_page.h"
+@@ -198,6 +201,9 @@
+     bool has_bhrb;
+ #endif
+     bool fpu_enabled;
++#ifdef QEMU_UAE
++    bool uae_cacheop_nofault;
++#endif
+     bool altivec_enabled;
+     bool vsx_enabled;
+     bool spe_enabled;
+@@ -4439,6 +4445,22 @@
+         return true;
+     }
+ 
++#ifdef QEMU_UAE
++    /*
++     * "cacheop_nofault" (default on for POWERPC_MMU_32B; disable via model
++     * option no_cacheop_nofault / cacheop_nofault=0 or
++     * QEMU_PPC_CACHEOP_NOFAULT=0): return before issuing the dummy load probe
++     * for dcbf, dcbst and icbi. MorphOS on CyberStorm PPC (604e) sets bit
++     * 0x40000000 in a PTE word 0 before running a dcbf/icbi loop over the
++     * page and rewriting the PTE; without a hardware TLB hit, QEMU's hash
++     * walk misses the modified PTE and raises a repeated DSI. dcbi and dcbz
++     * are unchanged.
++     */
++    if (ctx->uae_cacheop_nofault) {
++        return true;
++    }
++#endif
++
+     gen_set_access_type(ctx, ACCESS_CACHE);
+     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
+     gen_qemu_ld8u(ctx, EA, EA);
+@@ -4452,6 +4474,12 @@
+ 
+     REQUIRE_INSNS_FLAGS(ctx, CACHE);
+ 
++#ifdef QEMU_UAE
++    if (ctx->uae_cacheop_nofault) {
++        return true;
++    }
++#endif
++
+     gen_set_access_type(ctx, ACCESS_CACHE);
+     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
+     gen_qemu_ld8u(ctx, EA, EA);
+@@ -4518,6 +4546,12 @@
+ 
+     REQUIRE_INSNS_FLAGS(ctx, CACHE_ICBI);
+ 
++#ifdef QEMU_UAE
++    if (ctx->uae_cacheop_nofault) {
++        return true;
++    }
++#endif
++
+     gen_set_access_type(ctx, ACCESS_CACHE);
+ 
+     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
+@@ -5189,6 +5223,10 @@
+     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;
+     ctx->default_tcg_memop_mask = ctx->le_mode ? MO_LE : MO_BE;
+     ctx->flags = env->flags;
++#ifdef QEMU_UAE
++    ctx->uae_cacheop_nofault = qemu_uae_ppc_cacheop_nofault() &&
++                               env->mmu_model == POWERPC_MMU_32B;
++#endif
+ #if defined(TARGET_PPC64)
+     ctx->excp_model = env->excp_model;
+     ctx->sf_mode = (hflags >> HFLAGS_64) & 1;
+diff --git a/uae/qemu-uae-cpu.c b/uae/qemu-uae-cpu.c
+--- a/uae/qemu-uae-cpu.c
++++ b/uae/qemu-uae-cpu.c
+@@ -43,6 +43,7 @@
+ #include "cpu.h"
+ #include "helper_regs.h"
+ #include "qemu-uae.h"
++#include "qemu-uae-ppc-opts.h"
+ 
+ #include "uae/log.h"
+ #include "uae/ppc.h"
+@@ -156,7 +157,14 @@
+     }
+ }
+ 
+-static bool initialize(const char *model)
++static bool uae_cacheop_nofault = true;
++
++bool qemu_uae_ppc_cacheop_nofault(void)
++{
++    return uae_cacheop_nofault;
++}
++
++static bool initialize(const char *model, bool cacheop_nofault)
+ {
+     static bool initialized = false;
+     if (initialized) {
+@@ -178,6 +186,12 @@
+     /* Exception vector base at 0xfff00000, instead of 0x00000000 */
+     hreg_store_msr(state.env, 1 << MSR_EP, 0);
+ 
++    /* Publish the option before the vCPU can enter the translator. */
++    uae_cacheop_nofault = cacheop_nofault;
++    uae_log("QEMU: PPC dcbf/dcbst/icbi translation probe %s"
++            " (32-bit hash MMU only)\n",
++            cacheop_nofault ? "disabled" : "enabled");
++
+     /* Log CPU model identifier */
+     uae_log("QEMU: CPU PVR 0x%08x\n", state.env->spr[SPR_PVR]);
+ 
+@@ -244,19 +258,35 @@
+     return true;
+ }
+ 
+-static void log_unknown_ppc_option(const char *opt, size_t len, void *opaque)
++static bool ppc_option_matches(const char *opt, size_t len, const char *name)
+ {
+-    (void)opaque;
+-    uae_log("QEMU: ignoring unknown PPC model option '%.*s'\n",
+-            (int)len, opt);
++    return len == strlen(name) && strncasecmp(opt, name, len) == 0;
++}
++
++static void parse_ppc_option(const char *opt, size_t len, void *opaque)
++{
++    bool *cacheop_nofault = opaque;
++
++    if (ppc_option_matches(opt, len, "cacheop_nofault") ||
++        ppc_option_matches(opt, len, "cacheop_nofault=1")) {
++        *cacheop_nofault = true;
++    } else if (ppc_option_matches(opt, len, "no_cacheop_nofault") ||
++               ppc_option_matches(opt, len, "cacheop_nofault=0")) {
++        *cacheop_nofault = false;
++    } else {
++        uae_log("QEMU: ignoring unknown PPC model option '%.*s'\n",
++                (int)len, opt);
++    }
+ }
+ 
+-bool PPCAPI ppc_cpu_init(const char* model_opts, uint32_t hid1)
++bool PPCAPI ppc_cpu_init(const char *model_opts, uint32_t hid1)
+ {
+     char model[64];
++    const char *env = getenv("QEMU_PPC_CACHEOP_NOFAULT");
++    bool cacheop_nofault = !env || strcmp(env, "0") != 0;
+ 
+     if (!parse_model_string(model_opts, model, sizeof(model),
+-                            log_unknown_ppc_option, NULL) ||
++                            parse_ppc_option, &cacheop_nofault) ||
+         !qemu_uae_init_once()) {
+         return false;
+     }
+@@ -269,7 +299,7 @@
+     }
+     uae_log("QEMU: ppc_cpu_init_with_model %s => %s\n", model, qemu_model);
+     state.hid1 = hid1;
+-    return initialize(qemu_model);
++    return initialize(qemu_model, cacheop_nofault);
+ }
+ 
+ bool PPCAPI qemu_uae_ppc_init(const char* model, uint32_t hid1)
+diff --git a/uae/qemu-uae-ppc-opts.h b/uae/qemu-uae-ppc-opts.h
+new file mode 100644
+--- /dev/null
++++ b/uae/qemu-uae-ppc-opts.h
+@@ -0,0 +1,15 @@
++#ifndef QEMU_UAE_PPC_OPTS_H
++#define QEMU_UAE_PPC_OPTS_H
++
++/* PPC model options parsed by ppc_cpu_init() (uae/qemu-uae-cpu.c). */
++
++/*
++ * "cacheop_nofault": skip the dummy-load translation probe in dcbf/dcbst/icbi
++ * on the 32-bit hash MMU (target/ppc/translate.c, trans_DCBF/DCBST/ICBI).
++ * Enabled by default for MorphOS CyberStorm PPC compatibility; disable with
++ * model option "no_cacheop_nofault" / "cacheop_nofault=0" or env
++ * QEMU_PPC_CACHEOP_NOFAULT=0.
++ */
++bool qemu_uae_ppc_cacheop_nofault(void);
++
++#endif /* QEMU_UAE_PPC_OPTS_H */

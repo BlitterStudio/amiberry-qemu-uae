@@ -26,16 +26,16 @@ Native host mpg123: 0.32 s (generic C).
  3 files changed, 136 insertions(+), 2 deletions(-)
 
 diff --git a/target/ppc/fpu_hardfloat.c.inc b/target/ppc/fpu_hardfloat.c.inc
-index 46abd61c70..0cea3328e5 100644
+index 5382d18c82..d7f5438d25 100644
 --- a/target/ppc/fpu_hardfloat.c.inc
 +++ b/target/ppc/fpu_hardfloat.c.inc
-@@ -549,3 +549,21 @@ void helper_HF_FCMPU(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t bf)
+@@ -549,3 +549,21 @@ void HELPER(HF_FCMPU)(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t bf)
                      env->fpscr, get_float_exception_flags(&env->fp_status));
      }
  }
 +
 +/* QEMU_PPC_FPCONV=check: inline lfs/stfs conversion against the helper */
-+void helper_fpconv_check(uint64_t got, uint64_t ref, uint32_t store,
++void HELPER(fpconv_check)(uint64_t got, uint64_t ref, uint32_t store,
 +                         uint32_t unused)
 +{
 +    static uint64_t n;
@@ -52,7 +52,7 @@ index 46abd61c70..0cea3328e5 100644
 +    }
 +}
 diff --git a/target/ppc/helper.h b/target/ppc/helper.h
-index b15612b47a..25e34b071c 100644
+index 9db9bec651..42b502c942 100644
 --- a/target/ppc/helper.h
 +++ b/target/ppc/helper.h
 @@ -94,6 +94,7 @@ DEF_HELPER_2(fpscr_clrbit, void, env, i32)
@@ -64,7 +64,7 @@ index b15612b47a..25e34b071c 100644
  DEF_HELPER_4(FCMPO, void, env, i64, i64, i32)
  DEF_HELPER_4(FCMPU, void, env, i64, i64, i32)
 diff --git a/target/ppc/translate/fp-impl.c.inc b/target/ppc/translate/fp-impl.c.inc
-index af03618ab7..28deb43b38 100644
+index 3d28c4fba0..9d2644f2c1 100644
 --- a/target/ppc/translate/fp-impl.c.inc
 +++ b/target/ppc/translate/fp-impl.c.inc
 @@ -703,11 +703,109 @@ static void gen_mtfsfi(DisasContext *ctx)

@@ -1,3 +1,16 @@
+diff --git a/meson.build b/meson.build
+index 35e10d8cf1..9edbdea884 100644
+--- a/meson.build
++++ b/meson.build
+@@ -3873,6 +3873,8 @@ common_ss.add(files('cpu-common.c'))
+ user_ss.add(files('cpu-target.c'))
+ system_ss.add(files('cpu-target.c'))
+ 
++subdir('uae')
++
+ # Work around a gcc bug/misfeature wherein constant propagation looks
+ # through an alias:
+ #   https://gcc.gnu.org/bugzilla/show_bug.cgi?id=99696
 From e5d79f8e04c7ed40ddc0e2ed0a215bc5d9fa841e Mon Sep 17 00:00:00 2001
 From: Stefan Reinauer <stefan.reinauer@coreboot.org>
 Date: Wed, 27 May 2026 21:37:19 -0700
@@ -38,18 +51,6 @@ CPU execution and drive the exported main loop.
  create mode 100644 uae/qemu.h
  create mode 100644 uae/types.h
 
-diff --git a/meson.build b/meson.build
-index ab3e97eb9..94feda2eb 100644
---- a/meson.build
-+++ b/meson.build
-@@ -3846,6 +3846,7 @@ user_ss.add(files('cpu-target.c'))
- system_ss.add(files('cpu-target.c'))
- 
- subdir('system')
-+subdir('uae')
- 
- # Work around a gcc bug/misfeature wherein constant propagation looks
- # through an alias:
 diff --git a/system/cpus.c b/system/cpus.c
 index bded87feb..99b970ade 100644
 --- a/system/cpus.c

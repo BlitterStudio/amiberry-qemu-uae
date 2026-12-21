@@ -1,7 +1,7 @@
-From e604edea32be870d2bb7d46a758a131d8d54349f Mon Sep 17 00:00:00 2001
+From a50336da9f56976234d7b3c6fa8d082982787d25 Mon Sep 17 00:00:00 2001
 From: "orgin.org" <orgin.org@gmail.com>
 Date: Sun, 29 Nov 2026 22:26:24 +0100
-Subject: [PATCH 21/33] ppc: deliver sc from translated code on G3/G4
+Subject: [PATCH] ppc: deliver sc from translated code on G3/G4
 
 sc raised an exception: longjmp out of the TB, the BQL in the CPU loop to
 deliver it, then a fresh TB lookup. For the 7xx and 74xx exception models
@@ -17,12 +17,13 @@ program rounds on a G3 and a 7457 G4: all checksums correct.
 
 (cherry picked from commit 0468b4ca938b4e8aa2c47e2e19965047a69b5dd0)
 ---
- target/ppc/helper.h    |  1 +
- target/ppc/translate.c | 32 ++++++++++++++++++++++++++++++++
- 2 files changed, 33 insertions(+)
+ target/ppc/helper.h                  |  1 +
+ target/ppc/translate.c               |  3 +++
+ target/ppc/translate/misc-impl.c.inc | 29 ++++++++++++++++++++++++++++
+ 3 files changed, 33 insertions(+)
 
 diff --git a/target/ppc/helper.h b/target/ppc/helper.h
-index 6b2d19a3ad..05b805bf06 100644
+index 80d6616bab..bafcd63ba9 100644
 --- a/target/ppc/helper.h
 +++ b/target/ppc/helper.h
 @@ -16,6 +16,7 @@ DEF_HELPER_1(40x_rfci, void, env)
@@ -32,9 +33,9 @@ index 6b2d19a3ad..05b805bf06 100644
 +DEF_HELPER_2(sc_fast, void, env, i32)
  #if defined(TARGET_PPC64)
  DEF_HELPER_2(scv, noreturn, env, i32)
- DEF_HELPER_2(pminsn, void, env, i32)
+ DEF_HELPER_2(PMINSN, void, env, i32)
 diff --git a/target/ppc/translate.c b/target/ppc/translate.c
-index 01c23b0dba..be51a66f9c 100644
+index c07fa39430..bcf5093545 100644
 --- a/target/ppc/translate.c
 +++ b/target/ppc/translate.c
 @@ -199,6 +199,7 @@ struct DisasContext {
@@ -45,10 +46,23 @@ index 01c23b0dba..be51a66f9c 100644
      uint32_t flags;
      uint64_t insns_flags;
      uint64_t insns_flags2;
-@@ -3990,6 +3991,26 @@ static void gen_hrfid(DisasContext *ctx)
- #else
- #define POWERPC_SYSCALL POWERPC_EXCP_SYSCALL
- #endif
+@@ -5011,6 +5012,8 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     ctx->dr = (hflags >> HFLAGS_DR) & 1;
+     ctx->hv = (hflags >> HFLAGS_HV) & 1;
+     ctx->insns_flags = env->insns_flags;
++    ctx->sc_fast_model = env->excp_model == POWERPC_EXCP_7xx ||
++                         env->excp_model == POWERPC_EXCP_74xx;
+     ctx->insns_flags2 = env->insns_flags2;
+     ctx->access_type = -1;
+     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
+diff --git a/target/ppc/translate/misc-impl.c.inc b/target/ppc/translate/misc-impl.c.inc
+index 8144dbb1a1..a8768bdd74 100644
+--- a/target/ppc/translate/misc-impl.c.inc
++++ b/target/ppc/translate/misc-impl.c.inc
+@@ -230,6 +230,26 @@ TRANS64(MTMSRD, do_mtmsr, true)
+  * System Call and Return from Interrupt Instructions
+  */
+ 
 +#if !defined(CONFIG_USER_ONLY)
 +/*
 + * sc without the exception round trip: for the 7xx and 74xx exception
@@ -69,31 +83,22 @@ index 01c23b0dba..be51a66f9c 100644
 +}
 +#endif
 +
- static void gen_sc(DisasContext *ctx)
+ static bool do_SC(DisasContext *ctx, arg_SC *a, uint32_t excp)
  {
      uint32_t lev;
-@@ -4000,6 +4021,15 @@ static void gen_sc(DisasContext *ctx)
+@@ -240,6 +260,15 @@ static bool do_SC(DisasContext *ctx, arg_SC *a, uint32_t excp)
       * for Ultravisor which TCG does not support, so just ignore the top 6.
       */
-     lev = (ctx->opcode >> 5) & 0x1;
+     lev = a->lev & 0x1;
 +#if !defined(CONFIG_USER_ONLY)
 +    if (lev == 0 && sc_fast_ok(ctx)) {
 +        /* deliver it here and go on at the vector (helper_sc_fast) */
 +        gen_update_nip(ctx, ctx->cia);
 +        gen_helper_sc_fast(tcg_env, tcg_constant_i32(lev));
 +        ctx->base.is_jmp = DISAS_CHAIN;
-+        return;
++        return true;
 +    }
 +#endif
-     gen_exception_err(ctx, POWERPC_SYSCALL, lev);
+     gen_exception_err(ctx, excp, lev);
+     return true;
  }
- 
-@@ -6537,6 +6567,8 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
-     ctx->dr = (hflags >> HFLAGS_DR) & 1;
-     ctx->hv = (hflags >> HFLAGS_HV) & 1;
-     ctx->insns_flags = env->insns_flags;
-+    ctx->sc_fast_model = env->excp_model == POWERPC_EXCP_7xx ||
-+                         env->excp_model == POWERPC_EXCP_74xx;
-     ctx->insns_flags2 = env->insns_flags2;
-     ctx->access_type = -1;
-     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);

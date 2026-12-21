@@ -49,16 +49,16 @@ ranges). Guest check: MP3 decoding, an Odyssey page load and boot ran
 (cherry picked from commit 258093bd4b06677ca9848fe82e46e008085cd4c9)
 ---
  target/ppc/fpu_hardfloat.c.inc     | 551 +++++++++++++++++++++++++++++
- target/ppc/fpu_helper.c            |  32 +-
+ target/ppc/fpu_helper.c            |  34 +-
  target/ppc/helper.h                |  21 ++
  target/ppc/internal.h              |   5 +
  target/ppc/translate/fp-impl.c.inc | 152 +++++---
- 5 files changed, 708 insertions(+), 53 deletions(-)
+ 5 files changed, 709 insertions(+), 54 deletions(-)
  create mode 100644 target/ppc/fpu_hardfloat.c.inc
 
 diff --git a/target/ppc/fpu_hardfloat.c.inc b/target/ppc/fpu_hardfloat.c.inc
 new file mode 100644
-index 0000000000..46abd61c70
+index 0000000000..5382d18c82
 --- /dev/null
 +++ b/target/ppc/fpu_hardfloat.c.inc
 @@ -0,0 +1,551 @@
@@ -398,7 +398,7 @@ index 0000000000..46abd61c70
 +    set_float_exception_flags(0, &env->fp_status);                         \
 +    res = (expr);                                                          \
 +    *cpu_fpr_ptr(env, frt) = res;                                          \
-+    helper_compute_fprf_float64(env, res);                                 \
++    HELPER(compute_fprf_float64)(env, res);                                 \
 +    do_float_check_status(env, true, ra)
 +
 +/*
@@ -406,7 +406,7 @@ index 0000000000..46abd61c70
 + * softfloat must do it; SLOW is the standard softfloat operation.
 + */
 +#define HF_ARITH(NAME, OPN, PARAMS, INS, NIN, FAST, SLOW)                  \
-+HF_TARGET void helper_HF_##NAME(CPUPPCState *env, PARAMS, uint32_t frt)    \
++HF_TARGET void HELPER(HF_##NAME)(CPUPPCState *env, PARAMS, uint32_t frt)    \
 +{                                                                          \
 +    uintptr_t ra = GETPC();                                                \
 +    uint64_t res, fres = 0;                                                \
@@ -521,7 +521,7 @@ index 0000000000..46abd61c70
 +}
 +
 +#define HF_CONVERT(NAME, OPN, FAST, SLOW, FPRF)                            \
-+HF_TARGET void helper_HF_##NAME(CPUPPCState *env, uint64_t a,             \
++HF_TARGET void HELPER(HF_##NAME)(CPUPPCState *env, uint64_t a,             \
 +                                uint32_t frt)                              \
 +{                                                                          \
 +    uintptr_t ra = GETPC();                                                \
@@ -550,7 +550,7 @@ index 0000000000..46abd61c70
 +        res = (SLOW);                                                      \
 +        *cpu_fpr_ptr(env, frt) = res;                                      \
 +        if (FPRF) {                                                        \
-+            helper_compute_fprf_float64(env, res);                         \
++            HELPER(compute_fprf_float64)(env, res);                         \
 +        }                                                                  \
 +        do_float_check_status(env, true, ra);                              \
 +        sflags = get_float_exception_flags(&env->fp_status);               \
@@ -577,7 +577,7 @@ index 0000000000..46abd61c70
 +    return e == 0 ? !(x << 1) : e != 0x7ff || !(x << 12);
 +}
 +
-+void helper_HF_FCMPU(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t bf)
++void HELPER(HF_FCMPU)(CPUPPCState *env, uint64_t a, uint64_t b, uint32_t bf)
 +{
 +    uintptr_t ra = GETPC();
 +    uint64_t ffpscr = 0;
@@ -614,7 +614,7 @@ index 0000000000..46abd61c70
 +    }
 +}
 diff --git a/target/ppc/fpu_helper.c b/target/ppc/fpu_helper.c
-index c1bdde9e10..ec792c9ec5 100644
+index b2ca14a158..4a50624da0 100644
 --- a/target/ppc/fpu_helper.c
 +++ b/target/ppc/fpu_helper.c
 @@ -551,15 +551,21 @@ static uint64_t float_invalid_cvt(CPUPPCState *env, int flags,
@@ -623,7 +623,7 @@ index c1bdde9e10..ec792c9ec5 100644
  
 +/* do_<op> takes the return address (also used by hardfloat) */
  #define FPU_FCTI(op, cvt, nanval)                                      \
--uint64_t helper_##op(CPUPPCState *env, float64 arg)                    \
+-uint64_t HELPER(op)(CPUPPCState *env, float64 arg)                     \
 +static inline uint64_t do_##op(CPUPPCState *env, float64 arg,          \
 +                               uintptr_t ra)                           \
  {                                                                      \
@@ -635,17 +635,17 @@ index c1bdde9e10..ec792c9ec5 100644
      }                                                                  \
      return ret;                                                        \
 +}                                                                      \
-+uint64_t helper_##op(CPUPPCState *env, float64 arg)                    \
++uint64_t HELPER(op)(CPUPPCState *env, float64 arg)                     \
 +{                                                                      \
 +    return do_##op(env, arg, GETPC());                                 \
  }
  
  FPU_FCTI(FCTIW, int32, 0x80000000U)
-@@ -767,13 +773,17 @@ float64 helper_##name(CPUPPCState *env, float64 arg)                          \
+@@ -767,13 +773,17 @@ float64 HELPER(name)(CPUPPCState *env, float64 arg)                           \
  }
  
  #define FPU_HELPER(name, op, flags_handler)                                   \
--float64 helper_##name(CPUPPCState *env, float64 arg1, float64 arg2)           \
+-float64 HELPER(name)(CPUPPCState *env, float64 arg1, float64 arg2)            \
 +static inline float64 do_##name(CPUPPCState *env, float64 arg1,               \
 +                                float64 arg2, uintptr_t ra)                   \
  {                                                                             \
@@ -655,24 +655,24 @@ index c1bdde9e10..ec792c9ec5 100644
      flags_handler(env, flags, ra);                                            \
      return ret;                                                               \
 +}                                                                             \
-+float64 helper_##name(CPUPPCState *env, float64 arg1, float64 arg2)           \
++float64 HELPER(name)(CPUPPCState *env, float64 arg1, float64 arg2)            \
 +{                                                                             \
 +    return do_##name(env, arg1, arg2, GETPC());                               \
  }
  
  FPU_FRE(FRE, float64_div)
-@@ -871,8 +881,8 @@ uint32_t helper_FTSQRT(uint64_t frb)
+@@ -871,8 +881,8 @@ uint32_t HELPER(FTSQRT)(uint64_t frb)
      return 0x8 | (fg_flag ? 4 : 0) | (fe_flag ? 2 : 0);
  }
  
--void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+-void HELPER(FCMPU)(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
 -                  uint32_t crfD)
 +static inline void do_fcmpu(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
 +                            uint32_t crfD, uintptr_t ra)
  {
      CPU_DoubleU farg1, farg2;
      uint32_t ret = 0;
-@@ -898,10 +908,16 @@ void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+@@ -898,12 +908,18 @@ void HELPER(FCMPU)(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
                   && (float64_is_signaling_nan(farg1.d, &env->fp_status) ||
                       float64_is_signaling_nan(farg2.d, &env->fp_status)))) {
          /* sNaN comparison */
@@ -681,23 +681,26 @@ index c1bdde9e10..ec792c9ec5 100644
      }
  }
  
-+void helper_FCMPU(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
-+                  uint32_t crfD)
++void HELPER(FCMPU)(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
++                   uint32_t crfD)
 +{
 +    do_fcmpu(env, arg1, arg2, crfD, GETPC());
 +}
 +
- void helper_FCMPO(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
-                   uint32_t crfD)
+ void HELPER(FCMPO)(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+-                  uint32_t crfD)
++                   uint32_t crfD)
  {
-@@ -3657,3 +3673,5 @@ void helper_XVF64GERNN(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
+     CPU_DoubleU farg1, farg2;
+     uint32_t ret = 0;
+@@ -3657,3 +3673,5 @@ void HELPER(XVF64GERNN)(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
      vsxger(env, a, b, at, mask, true, true, true, vsxger_mul64,
             vsxger_muladd64, vsxger_zero64);
  }
 +
 +#include "fpu_hardfloat.c.inc"
 diff --git a/target/ppc/helper.h b/target/ppc/helper.h
-index 69f6ca9bec..b15612b47a 100644
+index e49924faa4..9db9bec651 100644
 --- a/target/ppc/helper.h
 +++ b/target/ppc/helper.h
 @@ -132,6 +132,27 @@ DEF_HELPER_4(FMADDS, i64, env, i64, i64, i64)
@@ -729,11 +732,11 @@ index 69f6ca9bec..b15612b47a 100644
  DEF_HELPER_2(FSQRTS, f64, env, f64)
  DEF_HELPER_2(FRE, i64, env, i64)
 diff --git a/target/ppc/internal.h b/target/ppc/internal.h
-index a3bb12afd9..31a293eff7 100644
+index 8ba12eb63d..64beb7e2e3 100644
 --- a/target/ppc/internal.h
 +++ b/target/ppc/internal.h
-@@ -331,4 +331,9 @@ static inline int ger_pack_masks(int pmsk, int ymsk, int xmsk)
- TCGTBCPUState ppc_get_tb_cpu_state(CPUState *cs);
+@@ -343,4 +343,9 @@ size_t ppc_get_note_size(const CPUState *cs, int class, int machine,
+                          int nr_cpus);
  #endif
  
 +/* FP on the host FPU (fpu_hardfloat.c.inc): 0 off, 1 on, 2 check */
@@ -743,7 +746,7 @@ index a3bb12afd9..31a293eff7 100644
 +
  #endif /* PPC_INTERNAL_H */
 diff --git a/target/ppc/translate/fp-impl.c.inc b/target/ppc/translate/fp-impl.c.inc
-index 464fb1d90f..af03618ab7 100644
+index e0d9fa2e24..3d28c4fba0 100644
 --- a/target/ppc/translate/fp-impl.c.inc
 +++ b/target/ppc/translate/fp-impl.c.inc
 @@ -29,10 +29,25 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)

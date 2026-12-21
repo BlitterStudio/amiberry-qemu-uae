@@ -1,0 +1,132 @@
+From d25ff7160689ae61aac934aa2073b3aaa388da2b Mon Sep 17 00:00:00 2001
+From: ShK <shk@localhost>
+Date: Sun, 13 Dec 2026 18:00:00 +0200
+Subject: [PATCH] uae: dllexport on the declarations, 'inval' only where
+ it is used
+
+Clang 23 with --enable-werror rejects two things in the QEMU-UAE code:
+
+- -Wdll-attribute-on-redeclaration: the plugin's exported functions get
+  dllexport only on their definitions. Put the export attribute on the
+  declarations as well: UAE_DECLARE_IMPORT_FUNCTION in uae/api.h (this
+  also marks the qemu_uae_slirp_init/qemu_uae_slirp_input declarations
+  of uae/qemu.h for export), the seven ppc_cpu_* prototypes in uae/ppc.h
+  that have definitions,
+  and qemu_uae_main_loop_should_exit in uae/qemu-uae.h.
+- -Wunused-but-set-variable: with QEMU_UAE, decode_legacy() skips the
+  invalid-bits check, so 'inval' is only written. Declare and compute it
+  in the non-UAE branch only.
+
+No change to the emulated CPU.
+---
+
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -5106,7 +5106,6 @@
+ static bool decode_legacy(PowerPCCPU *cpu, DisasContext *ctx, uint32_t insn)
+ {
+     opc_handler_t **table, *handler;
+-    uint32_t inval;
+ 
+     LOG_DISAS("translate opcode %08x (%02x %02x %02x %02x) (%s)\n",
+               insn, opc1(insn), opc2(insn), opc3(insn), opc4(insn),
+@@ -5137,19 +5136,19 @@
+         return false;
+     }
+ 
+-    if (unlikely(handler->type & (PPC_SPE | PPC_SPE_SINGLE | PPC_SPE_DOUBLE)
+-                 && Rc(insn))) {
+-        inval = handler->inval2;
+-    } else {
+-        inval = handler->inval1;
+-    }
+-
+ #ifdef QEMU_UAE
+     /*
+      * Toni Wilen confirmed that real CSPPC PPC CPU ignores invalid bits.
+      * Skip this check for UAE compatibility.
+      */
+ #else
++    uint32_t inval;
++    if (unlikely(handler->type & (PPC_SPE | PPC_SPE_SINGLE | PPC_SPE_DOUBLE)
++                 && Rc(insn))) {
++        inval = handler->inval2;
++    } else {
++        inval = handler->inval1;
++    }
+     if (unlikely((insn & inval) != 0)) {
+         qemu_log_mask(LOG_GUEST_ERROR, "invalid bits: %08x for opcode: "
+                       "%02x - %02x - %02x - %02x (%08x) "
+diff --git a/uae/api.h b/uae/api.h
+--- a/uae/api.h
++++ b/uae/api.h
+@@ -85,7 +85,7 @@
+ #else
+ 
+ #define UAE_DECLARE_IMPORT_FUNCTION(return_type, function_name, ...) \
+-	return_type UAECALL function_name(__VA_ARGS__);
++	UAE_EXPORT return_type UAECALL function_name(__VA_ARGS__);
+ 
+ #define UAE_DECLARE_EXPORT_FUNCTION(return_type, function_name, ...) \
+ 	typedef return_type (UAECALL * function_name ## _function)(__VA_ARGS__); \
+diff --git a/uae/ppc.h b/uae/ppc.h
+--- a/uae/ppc.h
++++ b/uae/ppc.h
+@@ -101,29 +101,29 @@
+     uint32_t alias;
+ } PPCMemoryRegion;
+ 
+-void PPCCALL ppc_cpu_version(int *major, int *minor, int *revision);
+-bool PPCCALL ppc_cpu_init(const char *model, uint32_t hid1);
++PPCAPI void PPCCALL ppc_cpu_version(int *major, int *minor, int *revision);
++PPCAPI bool PPCCALL ppc_cpu_init(const char *model, uint32_t hid1);
+ bool PPCCALL ppc_cpu_init_pvr(uint32_t pvr);
+ void PPCCALL ppc_cpu_close(void);
+ void PPCCALL ppc_cpu_stop(void);
+ void PPCCALL ppc_cpu_atomic_raise_ext_exception(void);
+ void PPCCALL ppc_cpu_atomic_cancel_ext_exception(void);
+-void PPCCALL ppc_cpu_map_memory(PPCMemoryRegion *regions, int count);
++PPCAPI void PPCCALL ppc_cpu_map_memory(PPCMemoryRegion *regions, int count);
+ void PPCCALL ppc_cpu_set_pc(int cpu, uint32_t value);
+-void PPCCALL ppc_cpu_run_continuous(void);
++PPCAPI void PPCCALL ppc_cpu_run_continuous(void);
+ void PPCCALL ppc_cpu_run_single(int count);
+ uint64_t PPCCALL ppc_cpu_get_dec(void);
+ void PPCCALL ppc_cpu_do_dec(int value);
+ void PPCCALL ppc_cpu_pause(int pause);
+-void PPCCALL ppc_cpu_reset(void);
+-void PPCCALL ppc_cpu_flush_jit(void);
++PPCAPI void PPCCALL ppc_cpu_reset(void);
++PPCAPI void PPCCALL ppc_cpu_flush_jit(void);
+ 
+ #define PPC_CPU_STATE_RUNNING 1
+ #define PPC_CPU_STATE_PAUSED 2
+ 
+ //int PPCCALL ppc_cpu_get_state();
+ bool PPCCALL ppc_cpu_check_state(int state);
+-void PPCCALL ppc_cpu_set_state(int state);
++PPCAPI void PPCCALL ppc_cpu_set_state(int state);
+ 
+ /* Other PPC defines */
+ 
+diff --git a/uae/qemu-uae.h b/uae/qemu-uae.h
+--- a/uae/qemu-uae.h
++++ b/uae/qemu-uae.h
+@@ -3,6 +3,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/thread.h"
++#include "uae/ppc.h"
+ 
+ /* Forward declaration */
+ struct CPUState;
+@@ -21,7 +22,7 @@
+ /* qemu-uae-cpu.c */
+ 
+ extern int uae_flush_requested;
+-bool qemu_uae_main_loop_should_exit(void);
++bool PPCAPI qemu_uae_main_loop_should_exit(void);
+ 
+ /* qemu-uae-main.c */
+ 
